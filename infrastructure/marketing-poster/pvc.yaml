@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: marketing-poster-data
+  namespace: marketing-poster
+  annotations:
+    # local-path uses WaitForFirstConsumer; apply with the Deployment so the PVC can bind.
+    argocd.argoproj.io/sync-wave: "1"
+    # Ledger/audit/Git cache: never delete or prune automatically (reclaim policy Delete).
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
