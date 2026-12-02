@@ -1,0 +1,5 @@
+# marketing-poster runtime: Python 3.12 standard library only.
+# Intentionally no third-party packages (HTTP, multipart, SigV4 and SQLite are
+# implemented with the stdlib), so there is nothing to pin or hash here.
+# System dependencies (git, openssh-client, tini) come from the pinned base
+# image's Debian release in the Dockerfile. Tests use stdlib unittest.

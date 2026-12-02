@@ -1,0 +1,77 @@
+# marketing-poster
+
+Publishes FocaLabs drafts to the Facebook Page and the Instagram professional
+account **only** after Mihai presses "Publică" on a Telegram card for that exact
+version. Specification: [`docs/operations/marketing-poster.md`](../../docs/operations/marketing-poster.md).
+
+Default mode is **DRY-RUN**: Telegram cards and callbacks can run against the
+real bot once a token exists. A pressed "Publică" runs every check, but never
+constructs a Meta client, never uploads to R2 and never writes `poster-results`.
+
+## v1 formats
+
+| platform  | format      | media                          |
+|-----------|-------------|--------------------------------|
+| facebook  | `feed_post` | JPEG or PNG + text (`/{page}/photos`, bytes as multipart `source`) |
+| instagram | `feed_post` | **JPEG only** + caption (temporary R2 `r2.dev` URL; PNG is rejected, never converted) |
+| instagram | `reel`      | MP4 + caption (resumable upload to `rupload.facebook.com`, no R2) |
+
+Anything else is rejected and reported on Telegram without a Publish button.
+
+## Safety properties (enforced in code and tests)
+
+- `H = SHA-256(v1 domain ‖ len‖draft_id ‖ len‖platform ‖ len‖format ‖ len‖media name ‖ len‖text bytes ‖ len‖media bytes)`,
+  8-byte big-endian lengths, no normalisation (`canonical.py`).
+- Card bytes are snapshotted immutably by `H` with the Git commit and blob IDs; publishing reads the
+  snapshot and re-verifies `H` (`snapshots.py`).
+- Callback: allowlisted numeric user **and** chat, same message ID, 128-bit one-use nonce (only its SHA-256
+  is stored), deadline; atomic consume (`ledger.py`).
+- Any new commit on `main` invalidates open cards. Before the first Meta mutation (and before the R2
+  upload and `media_publish`) the poster refetches and requires the same commit, blobs, hash, `aprobat`
+  status, no blocking result on `poster-results`, its own per-draft slot and the fixed Page/IG identity.
+- One transactional slot per `draft_id`; no retries of mutating calls; ambiguous responses ⇒
+  `outcome_unknown` + draft blocked until `reconcile-draft`.
+- Results: one commit per result touching only `published/<draft_id>.json`, pushed without force to
+  `refs/heads/poster-results` (the only ref the code can push), then read back by blob ID.
+- Ledger missing/corrupt/foreign ⇒ the service refuses to start; results on `poster-results` unknown to
+  the ledger, rewritten branches or an unknown nonce pressed by Mihai ⇒ global fail-closed.
+
+## Commands
+
+```bash
+# Offline DRY-RUN simulation (local fixture repo, fake Telegram/Meta/R2):
+python3 -m marketing_poster simulate            # prints a JSON report, exit 0 = passed
+
+# Full offline test suite:
+python3 -m unittest discover -s tests -t . -v
+
+# In the Pod (all mutating commands take the instance lock: stop the service first):
+python -m marketing_poster init-ledger --confirm-new-ledger   # explicit, refuses to overwrite
+python -m marketing_poster run                                # long polling; DRY-RUN by default
+python -m marketing_poster status
+python -m marketing_poster reconcile-draft <draft_id> --resolution published|failed [--meta-id ID] --note "..."
+python -m marketing_poster import-results                     # adopt poster-results records after a restore
+python -m marketing_poster clear-fail-closed --reason "..."
+python -m marketing_poster allow-reissue <draft_id>           # new card after failed/dry-run attempt
+python -m marketing_poster r2-sweep                           # live only
+```
+
+## Configuration (environment; secrets are mounted files, never values)
+
+| variable | notes |
+|----------|-------|
+| `POSTER_MODE` | `dry-run` (default) or `live` |
+| `POSTER_DATA_DIR` | PVC mount, default `/data` (ledger, audit, snapshots, Git mirror) |
+| `POSTER_GIT_REMOTE`, `POSTER_GIT_SSH_KEY_FILE`, `POSTER_GIT_KNOWN_HOSTS_FILE` | poster deploy key + pinned host key |
+| `POSTER_TELEGRAM_TOKEN_FILE`, `POSTER_TELEGRAM_ALLOWED_USER_ID`, `POSTER_TELEGRAM_ALLOWED_CHAT_ID` | dedicated poster bot |
+| `POSTER_FB_PAGE_ID`, `POSTER_IG_USER_ID`, `POSTER_LIVE_ACK` | live only; ACK must equal `publish-live:<page_id>:<ig_user_id>` |
+| `POSTER_META_TOKEN_FILE`, `POSTER_GRAPH_API_VERSION` | live only; version default `v24.0`, verify at the Meta gate |
+| `POSTER_R2_ENDPOINT`, `POSTER_R2_ACCESS_KEY_ID_FILE`, `POSTER_R2_SECRET_ACCESS_KEY_FILE`, `POSTER_R2_PUBLIC_BASE_URL` | live only; bucket fixed to `focalabs-poster-ig-temp`, public base must be its `https://pub-<id>.r2.dev` |
+
+In dry-run, Meta and R2 variables are not read at all.
+
+## Build
+
+`build-local.sh` follows `apps/marketing-agent`: build on dockerhome, import into k3s containerd. The
+Dockerfile runs the offline tests and simulation, so a failing check fails the build. Pin the base image
+digest in the build PR (coder-01 has no registry access).
