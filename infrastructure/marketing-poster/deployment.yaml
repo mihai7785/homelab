@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: marketing-poster
+  namespace: marketing-poster
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: marketing-poster
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: marketing-poster
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: k3s-server-01
+        kubernetes.io/arch: amd64
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Public resolvers only; the NetworkPolicy allows no cluster DNS.
+      dnsPolicy: None
+      dnsConfig:
+        nameservers:
+          - 1.1.1.1
+          - 1.0.0.1
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: poster
+          # Local-only amd64 image computed from the merged poster source by
+          # apps/marketing-poster/build-local.sh. NOT built/imported yet: import
+          # on k3s-server-01 at the approved gate before this manifest syncs.
+          # ENTRYPOINT/CMD come from the image (tini + python -m marketing_poster run).
+          image: localhost/marketing-poster:v1-8e07d8da3e567019
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          # DRY-RUN only: no Meta or R2 variables, Secrets or volumes exist here.
+          env:
+            - { name: POSTER_MODE, value: dry-run }
+            - { name: POSTER_DATA_DIR, value: /data }
+            - { name: POSTER_GIT_REMOTE, value: "git@github.com:mihai7785/focalabs-marketing.git" }
+            - { name: POSTER_GIT_SSH_KEY_FILE, value: /run/secrets/git/id_ed25519 }
+            - { name: POSTER_GIT_KNOWN_HOSTS_FILE, value: /run/config/github/known_hosts }
+            - { name: POSTER_TELEGRAM_TOKEN_FILE, value: /run/secrets/telegram/bot-token }
+            - name: POSTER_TELEGRAM_ALLOWED_USER_ID
+              valueFrom:
+                secretKeyRef: { name: marketing-poster-telegram, key: allowed-user-id }
+            - name: POSTER_TELEGRAM_ALLOWED_CHAT_ID
+              valueFrom:
+                secretKeyRef: { name: marketing-poster-telegram, key: allowed-chat-id }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+            - { name: telegram, mountPath: /run/secrets/telegram, readOnly: true }
+            - { name: git-key, mountPath: /run/secrets/git, readOnly: true }
+            - { name: github-known-hosts, mountPath: /run/config/github, readOnly: true }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: marketing-poster-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        # Decimal modes avoid YAML 1.1/1.2 octal ambiguity: 288 = 0440, 292 = 0444.
+        # Files are root-owned with group fsGroup 10001, so the poster reads them
+        # and ssh accepts the key (its "too open" check applies only to own files).
+        - name: telegram
+          secret:
+            secretName: marketing-poster-telegram
+            defaultMode: 288
+            items:
+              - { key: bot-token, path: bot-token }
+        - name: git-key
+          secret:
+            secretName: marketing-poster-git
+            defaultMode: 288
+            items:
+              - { key: id_ed25519, path: id_ed25519 }
+        - name: github-known-hosts
+          configMap:
+            name: marketing-poster-github-known-hosts
+            defaultMode: 292
+            items:
+              - { key: known_hosts, path: known_hosts }

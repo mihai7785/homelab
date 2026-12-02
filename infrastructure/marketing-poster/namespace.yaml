@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: marketing-poster
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+    # Deleting the Namespace would delete the ledger PVC (local-path reclaim
+    # policy is Delete). Keep it on app deletion or removal from Git.
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

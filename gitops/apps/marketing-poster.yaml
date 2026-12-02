@@ -1,0 +1,24 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: marketing-poster
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mihai7785/homelab.git
+    targetRevision: HEAD
+    path: infrastructure/marketing-poster
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: marketing-poster
+  # DRY-RUN only. Do not merge before the image import gate in
+  # docs/operations/marketing-poster-dry-run.md: this syncs automatically.
+  # No CreateNamespace: the Namespace manifest (wave -3) carries the
+  # Pod Security labels and must exist before anything else.
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
