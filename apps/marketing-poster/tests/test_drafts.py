@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from marketing_poster.canonical import content_hash
+from marketing_poster.canonical import content_hash, content_hash_v2
 from marketing_poster.drafts import DraftRejected, load_draft, scan_drafts
 from marketing_poster.fixtures import FixtureRepo, make_jpeg, make_mp4, make_png
 from marketing_poster.gitrepo import SubprocessGit
@@ -41,7 +41,10 @@ class DraftContractTest(unittest.TestCase):
         self.assertEqual(scan.rejected, [])
         ig = load_draft(self.git, commit, "ig1")
         self.assertEqual(ig.text, text)  # byte-exact, CRLF preserved
-        self.assertEqual(ig.content_hash, content_hash("ig1", "instagram", "feed_post", "media.jpg", text, make_jpeg()))
+        # v2 domain (no scheduled_at here); the v1 hash is kept only to honour v1 ledger decisions.
+        self.assertEqual(ig.content_hash,
+                         content_hash_v2("ig1", "instagram", "feed_post", "media.jpg", None, text, make_jpeg()))
+        self.assertEqual(ig.legacy_hash, content_hash("ig1", "instagram", "feed_post", "media.jpg", text, make_jpeg()))
         self.assertEqual(ig.source_commit, commit)
         self.assertEqual(len(ig.meta_blob), 40)
 

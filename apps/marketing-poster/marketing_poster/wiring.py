@@ -1,6 +1,7 @@
 """Builds the service from configuration. The only place the live gate opens."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -50,10 +51,10 @@ def build_live_parts(cfg: Config, ledger: Ledger, audit: AuditLog, transport: Tr
 
 
 def build_service(cfg: Config, *, telegram: Optional[TelegramApi] = None, transport: Optional[Transport] = None,
-                  git=None, audit: Optional[AuditLog] = None) -> Poster:
+                  git=None, audit: Optional[AuditLog] = None, clock=time.time) -> Poster:
     paths = data_paths(cfg.data_dir)
     audit = audit or AuditLog(paths["audit"])
-    ledger = Ledger(paths["ledger"])  # raises LedgerUnavailable: never auto-created
+    ledger = Ledger(paths["ledger"], clock=clock)  # raises LedgerUnavailable: never auto-created
     transport = transport or UrllibTransport()
     if telegram is None:
         telegram = HttpTelegramApi(transport, read_secret(cfg.telegram_token_file, "Telegram token"))
@@ -64,4 +65,4 @@ def build_service(cfg: Config, *, telegram: Optional[TelegramApi] = None, transp
     return Poster(mode=cfg.mode, allowed_user_id=cfg.allowed_user_id, allowed_chat_id=cfg.allowed_chat_id,
                   git=git, ledger=ledger, snapshots=SnapshotStore(paths["snapshots"]), telegram=telegram,
                   audit=audit, results=ResultWriter(git, audit), publisher=publisher, temp_host=host,
-                  card_ttl=cfg.card_ttl_seconds, r2_ambiguous_max_age=cfg.r2_ambiguous_max_age_seconds)
+                  card_ttl=cfg.card_ttl_seconds, r2_ambiguous_max_age=cfg.r2_ambiguous_max_age_seconds, clock=clock)

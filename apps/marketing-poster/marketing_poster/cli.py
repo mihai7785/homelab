@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .audit import AuditLog
 from .config import LIVE, Config, ConfigError
-from .ledger import Ledger, LedgerRefusal, LedgerUnavailable
+from .ledger import Ledger, LedgerRefusal, LedgerUnavailable, migrate_v2_to_v3
 from .results import ResultsError, parse_result
 
 
@@ -142,6 +142,31 @@ def cmd_allow_reissue(cfg: Config, args) -> int:
     return 0
 
 
+def cmd_rearm_draft(cfg: Config, args) -> int:
+    """Owner decision after a „Retrage”: the only way a withdrawn draft gets cards again."""
+    paths = _paths(cfg)
+    with instance_lock(paths["lock"]):
+        if not _ledger(cfg).rearm_withdrawn(args.draft_id):
+            print(f"refused: {args.draft_id} is not withdrawn by the owner (other blocks need reconcile-draft)",
+                  file=sys.stderr)
+            return 2
+        AuditLog(paths["audit"]).event("draft_rearmed", draft_id=args.draft_id, operator_reason=args.reason)
+        print(f"{args.draft_id} rearmed; the next poll may issue a new card for its current version")
+    return 0
+
+
+def cmd_migrate_ledger(args) -> int:
+    """Schema 2 -> 3 on an OFFLINE COPY. Never touches the source; never installs the result."""
+    try:
+        report = migrate_v2_to_v3(Path(args.source), Path(args.output), source_complete=args.source_complete)
+    except LedgerUnavailable as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 3
+    print(json.dumps(report, indent=2, sort_keys=True))
+    print("migrated copy written; verify it, then install it only through the reviewed rollout plan")
+    return 0
+
+
 def cmd_r2_sweep(cfg: Config, args) -> int:
     from .wiring import build_service
     if cfg.mode != LIVE:
@@ -179,6 +204,15 @@ def main(argv=None) -> int:
     p.add_argument("--reason", required=True)
     p = sub.add_parser("allow-reissue")
     p.add_argument("draft_id")
+    p = sub.add_parser("rearm-draft", help="lift an owner withdrawal („Retrage”) for one draft")
+    p.add_argument("draft_id")
+    p.add_argument("--reason", required=True)
+    p = sub.add_parser("migrate-ledger", help="migrate an offline COPY of a schema-2 ledger to schema 3")
+    p.add_argument("--source", required=True)
+    p.add_argument("--output", required=True, help="new file; must not exist")
+    p.add_argument("--source-complete", action="store_true",
+                   help="assert the copy is complete although it has no -wal file "
+                        "(service stopped cleanly, or copy made with sqlite3 .backup)")
     sub.add_parser("r2-sweep")
     p = sub.add_parser("simulate", help="offline DRY-RUN simulation with fakes")
     p.add_argument("--keep", help="keep the simulation directory here")
@@ -186,6 +220,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "simulate":
         return cmd_simulate(None, args)
+    if args.cmd == "migrate-ledger":
+        return cmd_migrate_ledger(args)
     try:
         cfg = Config.from_env()
     except ConfigError as exc:
@@ -194,6 +230,7 @@ def main(argv=None) -> int:
     handlers = {"run": cmd_run, "init-ledger": cmd_init_ledger, "status": cmd_status,
                 "reconcile-draft": cmd_reconcile_draft, "import-results": cmd_import_results,
                 "clear-fail-closed": cmd_clear_fail_closed, "allow-reissue": cmd_allow_reissue,
+                "rearm-draft": cmd_rearm_draft,
                 "r2-sweep": cmd_r2_sweep}
     try:
         return handlers[args.cmd](cfg, args)

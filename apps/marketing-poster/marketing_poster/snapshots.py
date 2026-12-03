@@ -10,8 +10,10 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
-from .canonical import content_hash, git_blob_id
+from .canonical import content_hash_v2, git_blob_id
+from .schedule import ScheduleError, parse_scheduled_at
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -32,6 +34,8 @@ class Snapshot:
     blobs: dict
     text: bytes = field(repr=False)
     media: bytes = field(repr=False)
+    scheduled_at: Optional[str] = None
+    scheduled_utc: Optional[float] = None
 
     @property
     def caption(self) -> str:
@@ -66,7 +70,8 @@ class SnapshotStore:
             snap = self.load(pkg.content_hash)
             # meta.json is not part of H (it may change without changing the
             # approved bytes); text/media blobs are fully determined by H.
-            if (snap.blobs.get("text"), snap.blobs.get("media")) != (pkg.text_blob, pkg.media_blob):
+            if (snap.blobs.get("text"), snap.blobs.get("media")) != (pkg.text_blob, pkg.media_blob) \
+                    or snap.scheduled_at != pkg.scheduled_at:
                 raise SnapshotCorrupt("blob mismatch for existing snapshot")
             return
         d.mkdir(parents=True, exist_ok=True)
@@ -76,6 +81,7 @@ class SnapshotStore:
             "content_hash": pkg.content_hash, "draft_id": pkg.draft_id, "platform": pkg.platform,
             "format": pkg.fmt, "media_file": pkg.media_file, "media_mime": pkg.media_info.mime,
             "source_commit": pkg.source_commit, "blobs": pkg.blob_ids(),
+            "scheduled_at": pkg.scheduled_at, "scheduled_utc": pkg.scheduled_utc,
         }
         self._write(d / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
 
@@ -85,14 +91,19 @@ class SnapshotStore:
             manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
             text = (d / "text.bin").read_bytes()
             media = (d / "media.bin").read_bytes()
-            recomputed = content_hash(manifest["draft_id"], manifest["platform"], manifest["format"],
-                                      manifest["media_file"], text, media)
+            scheduled_at = manifest["scheduled_at"]  # a v1 manifest has no key: unreadable for v2
+            recomputed = content_hash_v2(manifest["draft_id"], manifest["platform"], manifest["format"],
+                                         manifest["media_file"], scheduled_at, text, media)
+            # The UTC instant is recomputed from the bound string, never trusted from the file.
+            scheduled_utc = None if scheduled_at is None else parse_scheduled_at(scheduled_at).utc
             blobs = manifest["blobs"]
             snap = Snapshot(h, manifest["draft_id"], manifest["platform"], manifest["format"],
                             manifest["media_file"], manifest["media_mime"], manifest["source_commit"],
-                            dict(blobs), text, media)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                            dict(blobs), text, media, scheduled_at, scheduled_utc)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ScheduleError):
             raise SnapshotCorrupt("snapshot unreadable") from None
+        if manifest.get("scheduled_utc") != scheduled_utc:
+            raise SnapshotCorrupt("snapshot schedule mismatch")
         if recomputed != h or manifest.get("content_hash") != h:
             raise SnapshotCorrupt("snapshot hash mismatch")
         if git_blob_id(text) != snap.blobs.get("text") or git_blob_id(media) != snap.blobs.get("media"):
