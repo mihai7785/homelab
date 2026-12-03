@@ -477,6 +477,22 @@ class Ledger:
             c.execute("UPDATE attempts SET state='publishing', updated_at=? WHERE attempt_id=?",
                       (self.clock(), attempt_id))
 
+    def record_progress(self, attempt_id: str, container_id: str, phase: str) -> None:
+        """Durably note a provider object ID and the phase reached by a `publishing`
+        attempt before the next external mutation (existing columns, no schema change).
+        The ID can be set once and never replaced; the phase lives in `error` with a
+        `progress:` prefix until the attempt finishes."""
+        with self.tx() as c:
+            row = c.execute("SELECT state, container_id FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row is None or row[0] != "publishing":
+                raise LedgerRefusal("attempt_not_publishing")
+            if row[1] is not None and row[1] != container_id:
+                raise LedgerRefusal("container_id_conflict")
+            if c.execute("SELECT 1 FROM slots WHERE attempt_id=?", (attempt_id,)).fetchone() is None:
+                raise LedgerRefusal("slot_lost")
+            c.execute("UPDATE attempts SET container_id=?, error=?, updated_at=? WHERE attempt_id=?",
+                      (container_id, "progress:" + phase, self.clock(), attempt_id))
+
     # -- scheduled approvals (v2) -------------------------------------------
     def schedule_attempt(self, card: Card, mode: str, withdraw_nonce_sha256: str, chat_id: int) -> str:
         """One transaction: the approved future slot, its per-draft reservation and
@@ -642,8 +658,10 @@ class Ledger:
             if state == "cancelled" and row["state"] != "approval_received":
                 # Once `publishing`, a Meta call may have happened: never claim a cancellation.
                 raise LedgerRefusal("cancel_after_publishing")
-            c.execute("UPDATE attempts SET state=?, meta_id=?, container_id=?, permalink=?, error=?, updated_at=? "
-                      "WHERE attempt_id=?", (state, meta_id, container_id, permalink, error, self.clock(), attempt_id))
+            # A container/video ID persisted by record_progress is never dropped by the final write.
+            c.execute("UPDATE attempts SET state=?, meta_id=?, container_id=COALESCE(?, container_id), permalink=?, "
+                      "error=?, updated_at=? WHERE attempt_id=?",
+                      (state, meta_id, container_id, permalink, error, self.clock(), attempt_id))
             if state in ("published", "outcome_unknown"):
                 c.execute("UPDATE slots SET state=? WHERE attempt_id=?", (state, attempt_id))
             else:
@@ -712,8 +730,12 @@ class Ledger:
                               "WHERE attempt_id=?", (self.clock(), row["attempt_id"]))
                     c.execute("DELETE FROM slots WHERE attempt_id=?", (row["attempt_id"],))
                 else:
-                    c.execute("UPDATE attempts SET state='outcome_unknown', error='interrupted_during_publish', "
-                              "updated_at=? WHERE attempt_id=?", (self.clock(), row["attempt_id"]))
+                    # Keep the last persisted phase (record_progress) next to the reason.
+                    error = "interrupted_during_publish"
+                    if (row["error"] or "").startswith("progress:"):
+                        error += ":" + row["error"][len("progress:"):]
+                    c.execute("UPDATE attempts SET state='outcome_unknown', error=?, updated_at=? WHERE attempt_id=?",
+                              (error, self.clock(), row["attempt_id"]))
                     c.execute("UPDATE slots SET state='outcome_unknown' WHERE attempt_id=?", (row["attempt_id"],))
                     c.execute("INSERT OR IGNORE INTO blocks(draft_id, reason, at) VALUES (?,?,?)",
                               (row["draft_id"], "interrupted_during_publish", self.clock()))
