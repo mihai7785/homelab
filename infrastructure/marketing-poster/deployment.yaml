@@ -6,6 +6,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "1"
 spec:
+  # Restore one replica only after the offline ledger migration to schema 3 is installed and verified.
   replicas: 1
   revisionHistoryLimit: 2
   strategy:
