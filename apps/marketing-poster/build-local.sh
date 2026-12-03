@@ -10,7 +10,7 @@ for cmd in ssh tar sha256sum find sort; do command -v "$cmd" >/dev/null; done
 ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8)
 mapfile -t sources < <(find Dockerfile requirements.txt marketing_poster tests -type f -not -path '*/__pycache__/*' | LC_ALL=C sort)
 source_hash=$(sha256sum "${sources[@]}" | sha256sum | cut -c1-16)
-image="localhost/marketing-poster:v1-${source_hash}"
+image="localhost/marketing-poster:v2-${source_hash}"
 builder="marketing-poster-${source_hash}-$$"
 helper_preexisting=1
 

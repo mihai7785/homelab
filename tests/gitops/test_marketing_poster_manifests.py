@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INFRA = ROOT / "infrastructure" / "marketing-poster"
 APP = ROOT / "gitops" / "apps" / "marketing-poster.yaml"
 NS = "marketing-poster"
-IMAGE = "localhost/marketing-poster:v1-8e07d8da3e567019"
+IMAGE = "localhost/marketing-poster:v2-255bff9c4c692d94"
 GITHUB_KEY = ("github.com ssh-ed25519 "
               "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
 PUBLIC_EXCEPT = {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -121,7 +121,7 @@ class MarketingPosterManifests(unittest.TestCase):
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(app).as_posix()}\n"
             for p in sorted(sources, key=lambda p: p.relative_to(app).as_posix())
         ).encode("utf-8")
-        expected = "localhost/marketing-poster:v1-" + hashlib.sha256(listing).hexdigest()[:16]
+        expected = "localhost/marketing-poster:v2-" + hashlib.sha256(listing).hexdigest()[:16]
         self.assertEqual(self.container["image"], expected)
 
     def test_pod_hardening_and_placement(self):

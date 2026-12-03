@@ -5,12 +5,13 @@ FROM python:3.12.8-slim-bookworm@sha256:2199a62885a12290dc9c5be3ca0681d367576ab7
 # git + ssh for the deploy-key fetch/push of focalabs-marketing; tini as PID 1.
 RUN apt-get -o Acquire::Retries=3 update && \
     DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-      git openssh-client tini passwd && \
+      git openssh-client tini passwd tzdata && \
     rm -rf /var/lib/apt/lists/* && \
     git --version && ssh -V && tini --version && \
     groupadd --gid 10001 poster && \
     useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin poster && \
-    getent passwd 10001 >/dev/null
+    getent passwd 10001 >/dev/null && \
+    python -c "from zoneinfo import ZoneInfo; assert ZoneInfo('Europe/Bucharest').key == 'Europe/Bucharest'"
 
 WORKDIR /app
 COPY requirements.txt ./
