@@ -21,6 +21,7 @@ from .r2 import R2Error, TempMediaHost
 
 GRAPH_HOST = "https://graph.facebook.com"
 RUPLOAD_PREFIX = "https://rupload.facebook.com/ig-api-upload/"
+FB_VIDEO_UPLOAD_PREFIX = "https://rupload.facebook.com/video-upload/"
 # Graph error codes that do not prove the request had no effect.
 AMBIGUOUS_GRAPH_CODES = {-2, -1, 1, 2, 4, 17, 32, 341, 368, 613}
 _ID_RE = re.compile(r"^[0-9]{1,30}$")
@@ -256,10 +257,10 @@ class GraphClient:
             raise MetaCallError(stage, exc.maybe_sent, f"transport/{exc.kind}") from None
         return self._decode(resp, stage)
 
-    def rupload(self, url: str, data: bytes, stage: str) -> dict:
+    def rupload(self, url: str, data: bytes, stage: str, prefix: str = RUPLOAD_PREFIX) -> dict:
         if not self._mutations_enabled:
             raise DryRunViolation(stage)
-        if not url.startswith(RUPLOAD_PREFIX):
+        if prefix not in (RUPLOAD_PREFIX, FB_VIDEO_UPLOAD_PREFIX) or not url.startswith(prefix):
             raise MetaCallError(stage, False, "unexpected_upload_host")
         headers = {"Authorization": f"OAuth {self._token.reveal()}", "offset": "0",
                    "file_size": str(len(data)), "Content-Type": "application/octet-stream"}
@@ -271,6 +272,7 @@ class GraphClient:
 
 
 Guard = Callable[[str], None]
+Progress = Callable[[str, str], None]  # (provider object ID, phase) -> durable ledger note
 _SAFE_ISSUE_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 _PAGE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{1,2048}$")
 PAGE_PUBLISH_TASK = "CREATE_CONTENT"
@@ -293,7 +295,7 @@ def _config_issue(resp: dict) -> Optional[str]:
 class MetaPublisher:
     def __init__(self, graph: GraphClient, page_id: str, ig_user_id: str, temp_host: Optional[TempMediaHost],
                  audit, *, poll_seconds: float = 5.0, image_polls: int = 24, reel_polls: int = 120,
-                 sleep: Callable[[float], None] = time.sleep):
+                 fb_publish_polls: int = 24, sleep: Callable[[float], None] = time.sleep):
         if not _ID_RE.match(page_id) or not _ID_RE.match(ig_user_id):
             raise ValueError("fixed numeric Page/IG IDs required")
         self.graph = graph
@@ -304,6 +306,7 @@ class MetaPublisher:
         self.poll_seconds = poll_seconds
         self.image_polls = image_polls
         self.reel_polls = reel_polls
+        self.fb_publish_polls = fb_publish_polls
         self.sleep = sleep
 
     # -- read-only ---------------------------------------------------------
@@ -376,10 +379,14 @@ class MetaPublisher:
         return value if isinstance(value, str) and value.startswith("https://") else None
 
     # -- publication -------------------------------------------------------
-    def publish(self, attempt_id: str, snap, guard: Guard) -> PublishResult:
+    def publish(self, attempt_id: str, snap, guard: Guard, progress: Optional[Progress] = None) -> PublishResult:
         key = (snap.platform, snap.fmt)
         if key == ("facebook", "feed_post"):
             return self._facebook_image(snap, guard)
+        if key == ("facebook", "reel"):
+            if progress is None:
+                return PublishResult("failed", error="fb_reel:no_progress_ledger")
+            return FacebookReel(self, snap, guard, progress).run()
         if key == ("instagram", "feed_post"):
             return self._instagram_image(attempt_id, snap, guard)
         if key == ("instagram", "reel"):
@@ -559,3 +566,164 @@ class MetaPublisher:
             return PublishResult(state, container_id=container_id, error=f"ig_reel_container:status_{status}")
         return self._media_publish(container_id, guard, on_definitive_fail=lambda: None,
                                    on_ambiguous=lambda: None, on_published=lambda: [])
+
+
+def _phase_status(status: dict, phase: str) -> Optional[str]:
+    value = status.get(phase)
+    if isinstance(value, dict) and isinstance(value.get("status"), str):
+        return value["status"]
+    return None
+
+
+class FacebookReel:
+    """One Facebook Page Reel: start -> direct binary upload -> processing ->
+    finish (exactly once) -> read-back. Each provider ID/phase is persisted
+    through `progress` before the next mutation. Nothing is ever re-sent: once
+    a request may have reached Meta, an unproven outcome is outcome_unknown."""
+
+    STATUS_FIELDS = "status"
+    READBACK_FIELDS = "status,published,description,permalink_url,privacy"
+
+    def __init__(self, publisher: MetaPublisher, snap, guard: Guard, progress: Progress):
+        self.p = publisher
+        self.graph = publisher.graph
+        self.snap = snap
+        self.guard = guard
+        self.progress = progress
+        self.video_id: Optional[str] = None
+
+    def _result(self, state: str, error: Optional[str] = None, **kw) -> PublishResult:
+        return PublishResult(state, container_id=self.video_id, error=error, **kw)
+
+    def _unknown(self, error: str, **kw) -> PublishResult:
+        return self._result("outcome_unknown", error, **kw)
+
+    def _note(self, phase: str) -> Optional[PublishResult]:
+        try:
+            self.progress(self.video_id, phase)
+        except Exception as exc:  # noqa: BLE001 - cannot persist: stop before any further mutation
+            return self._unknown(f"fb_reel_{phase}:ledger_{type(exc).__name__}")
+        self.p.audit.event("fb_reel_progress", phase=phase, video_id=self.video_id)
+        return None
+
+    def _status(self, fields: str = STATUS_FIELDS) -> Optional[dict]:
+        try:
+            return self.graph.get(self.video_id, fields, stage="fb_reel_status")
+        except MetaCallError:
+            return None
+
+    def run(self) -> PublishResult:
+        if self.snap.media_mime != "video/mp4":
+            return PublishResult("failed", error="reel_requires_mp4")
+        self.guard("meta_first_mutation")
+        try:
+            resp = self.graph.post(f"{self.p.page_id}/video_reels", {"upload_phase": "start"},
+                                   stage="fb_reel_start")
+        except MetaCallError as exc:
+            # A definitive start rejection created nothing; anything else is unknown.
+            return self.p._from_error(exc)
+        video_id = resp.get("video_id")
+        if not isinstance(video_id, str) or not _ID_RE.match(video_id):
+            return self._unknown("fb_reel_start:unparseable")
+        self.video_id = video_id
+        stop = self._note("started")
+        if stop:
+            return stop
+        expected = f"{FB_VIDEO_UPLOAD_PREFIX}{self.graph.version}/{video_id}"
+        upload_url = resp.get("upload_url", expected)
+        if upload_url != expected:
+            # Exact match only: no other host, path, port, query or fragment ever gets the token.
+            return self._unknown("fb_reel_start:unexpected_upload_url")
+        try:
+            up = self.graph.rupload(expected, self.snap.media, stage="fb_reel_upload", prefix=FB_VIDEO_UPLOAD_PREFIX)
+        except MetaCallError as exc:
+            # Without `finish` nothing is published, but an uncertain upload is never resumed blindly.
+            return self._result("outcome_unknown" if exc.ambiguous else "failed", f"{exc.stage}:{exc.code}")
+        if up.get("success") is not True:
+            return self._unknown("fb_reel_upload:no_success")
+        stop = self._note("uploaded")
+        if stop:
+            return stop
+        processed = self._wait_processed()
+        if processed is not None:
+            return processed
+        try:
+            self.guard("fb_reel_finish")
+        except RecheckFailed as exc:
+            # finish never sent: nothing can be published; keep the uploaded video ID visible.
+            return self._result("failed", "recheck:" + exc.code)
+        stop = self._note("finish_sent")
+        if stop:
+            return stop
+        return self._finish()
+
+    def _wait_processed(self) -> Optional[PublishResult]:
+        """None when upload and processing are confirmed complete and nothing is published yet."""
+        status = None
+        for i in range(self.p.reel_polls):
+            data = self._status()
+            status = data.get("status") if isinstance(data, dict) else None
+            if isinstance(status, dict):
+                upload = _phase_status(status, "uploading_phase")
+                processing = _phase_status(status, "processing_phase")
+                publishing = _phase_status(status, "publishing_phase")
+                if publishing not in (None, "not_started"):
+                    return self._unknown(f"fb_reel_status:publishing_before_finish_{publishing}"[:80])
+                if "error" in (upload, processing) or status.get("video_status") == "error":
+                    # Meta rejected the upload/processing and `finish` was never sent.
+                    return self._result("failed", "fb_reel_status:processing_error")
+                if upload == "complete" and processing == "complete":
+                    return None
+            if i + 1 < self.p.reel_polls:
+                self.p.sleep(self.p.poll_seconds)
+        return self._unknown("fb_reel_status:not_ready" if isinstance(status, dict) else "fb_reel_status:unreadable")
+
+    def _finish(self) -> PublishResult:
+        form = {"upload_phase": "finish", "video_id": self.video_id, "video_state": "PUBLISHED",
+                "description": self.snap.caption}
+        try:
+            resp = self.graph.post(f"{self.p.page_id}/video_reels", form, stage="fb_reel_finish")
+        except MetaCallError as exc:
+            # Never re-POST. Resolve read-only.
+            proof = self._readback()
+            if proof.state == "published":
+                if not exc.ambiguous:
+                    return self._unknown(f"contradictory:{exc.stage}:{exc.code}", meta_id=self.video_id,
+                                         permalink=proof.permalink)
+                proof.error = "resolved_by_readback"
+                return proof
+            # Publishing is asynchronous: once `finish` may have reached Meta, an error
+            # (even a definitive one) cannot prove the Reel will never appear.
+            return self._unknown(f"{exc.stage}:{exc.code}")
+        if resp.get("success") is not True:
+            return self._unknown("fb_reel_finish:no_success", meta_id=self.video_id)
+        return self._readback()
+
+    def _readback(self) -> PublishResult:
+        """published only with positive proof of the exact approved caption, public and complete."""
+        data = None
+        for i in range(self.p.fb_publish_polls):
+            data = self._status(self.READBACK_FIELDS)
+            status = data.get("status") if isinstance(data, dict) else None
+            phase = _phase_status(status, "publishing_phase") if isinstance(status, dict) else None
+            if phase == "complete" or phase == "error":
+                break
+            if i + 1 < self.p.fb_publish_polls:
+                self.p.sleep(self.p.poll_seconds)
+        if not isinstance(data, dict) or not isinstance(data.get("status"), dict):
+            return self._unknown("fb_reel_readback:unavailable", meta_id=self.video_id)
+        phase = _phase_status(data["status"], "publishing_phase")
+        if phase != "complete":
+            return self._unknown(f"fb_reel_readback:publishing_{phase}"[:80], meta_id=self.video_id)
+        link = data.get("permalink_url")
+        permalink = link if isinstance(link, str) and link.startswith("https://www.facebook.com/") else None
+        if data.get("published") is not True:
+            return self._unknown("fb_reel_readback:not_published", meta_id=self.video_id, permalink=permalink)
+        if data.get("description") != self.snap.caption:
+            return self._unknown("fb_reel_readback:caption_mismatch", meta_id=self.video_id, permalink=permalink,
+                                 alerts=[f"Reel Facebook {self.video_id} publicat, dar descrierea citită diferă de "
+                                         "caption-ul aprobat. Verificare manuală, fără retry."])
+        privacy = data.get("privacy")
+        if not isinstance(privacy, dict) or privacy.get("value") != "EVERYONE":
+            return self._unknown("fb_reel_readback:not_public", meta_id=self.video_id, permalink=permalink)
+        return self._result("published", meta_id=self.video_id, permalink=permalink)

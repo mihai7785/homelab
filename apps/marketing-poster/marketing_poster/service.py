@@ -480,6 +480,7 @@ class Poster:
         lines = [
             f"Decizie pentru {pkg.draft_id}",
             f"Destinație: {pkg.spec.label}",
+            *([f"Audiență: {pkg.spec.audience}"] if pkg.spec.audience else []),
             f"Media: {pkg.media_file} ({pkg.media_info.describe()}, {len(pkg.media)} B) — documentul de mai sus",
             f"Caption: {len(pkg.text)} B în {chunk_count} mesaj(e) de mai sus, octeți exacți",
             f"Hash: {pkg.content_hash}",
@@ -1007,8 +1008,11 @@ class Poster:
             self._recheck(binding, attempt_id, stage, expected_head)
             self.ledger.mark_publishing(attempt_id)
 
+        def progress(container_id: str, phase: str) -> None:
+            self.ledger.record_progress(attempt_id, container_id, phase)
+
         try:
-            result = self.publisher.publish(attempt_id, snap, guard)
+            result = self.publisher.publish(attempt_id, snap, guard, progress)
         except RecheckFailed as exc:
             # Raised by a guard before the next mutation: media_publish was not called.
             result = PublishResult("failed", error="recheck:" + exc.code)
