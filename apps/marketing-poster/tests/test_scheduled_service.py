@@ -692,3 +692,44 @@ class ReviewFindingsTest(ScheduledCase):
         self.poster._timer_loop(stop, error_wait=0.0)
         self.assertEqual(len(calls), 2)
         self.assertTrue(self.events("timer_error"))
+
+
+class ReviewRound2Test(ScheduledCase):
+    def test_retrage_after_claim_then_cancel_still_withdraws_draft(self):
+        self.approve()
+        msg = self.confirmation()
+        self.at(self.due)
+        start = self.git.fetches
+
+        def race(n):
+            if n == start + 2:
+                self.write_ig(self.due, text=b"Race #focalabs\n")
+                self.repo.commit_and_push("agent: race")
+        self.git.before_fetch = race
+        self.poster.run_due()
+        self.git.before_fetch = None
+        self.assertEqual(self.ledger.attempts()[0].state, "cancelled")
+        self.withdraw(msg)
+        self.assertEqual(self.ledger.block_reason(IG_ID), "withdrawn_by_owner")
+        self.assertFalse(any("apel Meta deja pornit" in t for t in self.tg.texts()))
+        cards = len(self.ig_cards())
+        self.poster.poll_git()
+        self.assertEqual(len(self.ig_cards()), cards)
+
+    def test_early_withdraw_that_raises_is_retried(self):
+        self.approve()
+        msg = self.confirmation()
+        self.poster._reconciled = False
+        self.tg.press(msg, self.tg.button(msg, "w"), user_id=OWNER)
+        original = self.poster.handle_update
+        calls = []
+
+        def flaky(update):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("transient")
+            return original(update)
+        self.poster.handle_update = flaky
+        self.poster.process_withdrawals_while_unreconciled()
+        self.poster.process_withdrawals_while_unreconciled()
+        self.assertEqual(self.ledger.attempts()[0].state, "withdrawn")

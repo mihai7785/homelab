@@ -388,3 +388,14 @@ class MigrationWalTest(unittest.TestCase):
         migrate_v2_to_v3(src, self.tmp / "out.sqlite3", source_complete=True)
         self.assertEqual(Ledger(self.tmp / "out.sqlite3").block_reason("d-late"),
                          "outcome_unknown_requires_reconciliation")
+
+
+class MigrationEmptyWalTest(MigrationWalTest):
+    def test_empty_wal_sidecar_counts_as_missing(self):
+        dst_dir = self.tmp / "copy-empty-wal"
+        dst_dir.mkdir()
+        shutil.copy2(self.live, dst_dir / "poster.sqlite3")
+        (dst_dir / "poster.sqlite3-wal").write_bytes(b"")
+        with self.assertRaises(LedgerUnavailable) as ctx:
+            migrate_v2_to_v3(dst_dir / "poster.sqlite3", self.tmp / "out.sqlite3")
+        self.assertEqual(str(ctx.exception), "migration_source_wal_mode_without_wal_file")

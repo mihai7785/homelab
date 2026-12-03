@@ -218,15 +218,15 @@ class Poster:
             self._invalidate("new_revision")
             self.ledger.set_meta("last_main_commit", head)
             self.audit.event("revision_seen", commit=head, previous=last)
+        for card in self.ledger.expire_cards():
+            self._remove_buttons(card)
+            self.audit.event("card_expired", draft_id=card.draft_id, nonce_sha256=card.nonce_sha256[:16])
         if self.ledger.fail_closed_reason():
             return None
         self._check_scheduled(head)
         return head, blocking
 
     def _issue_locked(self, head: str, blocking: Dict[str, dict]) -> None:
-        for card in self.ledger.expire_cards():
-            self._remove_buttons(card)
-            self.audit.event("card_expired", draft_id=card.draft_id, nonce_sha256=card.nonce_sha256[:16])
         if self.ledger.fail_closed_reason():
             return
         self._flush_results()
@@ -532,11 +532,12 @@ class Poster:
             data = cq.get("data")
             if not (isinstance(data, str) and data.startswith("w:")):
                 continue
-            self._early_handled.add(update_id)
             try:
                 self.handle_update(update)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - retried on the next pass (a used card is then refused)
                 self.audit.event("update_failed", update_id=update_id, error=type(exc).__name__)
+                continue
+            self._early_handled.add(update_id)
             handled += 1
         return handled
 
@@ -751,6 +752,13 @@ class Poster:
             return self._deny(cq, f"card_{current.state if current else 'missing'}",
                               "„Retrage” indisponibil: folosit, expirat sau programarea s-a închis.")
         self._remove_buttons(card)
+        if outcome == "withdrawn_after_close":
+            self.audit.event("draft_withdrawn", draft_id=attempt.draft_id, attempt_id=attempt.attempt_id,
+                             attempt_state=attempt.state, nonce_sha256=card.nonce_sha256[:16])
+            self._answer(cq, "Retras.")
+            self._say(f"↩ {attempt.draft_id}: slotul se închisese deja fără apel Meta ({attempt.state}); draftul este "
+                      "retras, terminal până la rearm explicit.")
+            return
         if outcome != "withdrawn":
             state = outcome.split(":", 1)[1]
             self._deny(cq, "withdraw_refused_" + state, "Nu mai poate fi retras.")

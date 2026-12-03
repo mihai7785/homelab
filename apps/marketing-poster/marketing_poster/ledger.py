@@ -581,6 +581,13 @@ class Ledger:
                 # Closed because the slot was claimed: tell the owner it can no longer be stopped.
                 if row["chat_id"] == chat_id and row["message_id"] == message_id and row["closed_reason"] == "slot_due":
                     state = c.execute("SELECT state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                    if state and state[0] in CLOSED_WITHOUT_META:
+                        # Claimed, then aborted before any Meta call: honour the owner's terminal withdrawal.
+                        c.execute("UPDATE cards SET state='used', closed_reason='withdraw' WHERE nonce_sha256=?",
+                                  (nonce_sha256,))
+                        self._block_withdrawn(c, row["draft_id"], self.clock())
+                        return "withdrawn_after_close", self._attempt(c.execute(
+                            "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
                     return f"refused:{state[0] if state else 'missing'}", None
                 return "card_unusable", None
             state = c.execute("SELECT state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
@@ -817,13 +824,18 @@ def _private_source_copy(source: Path, source_complete: bool) -> Path:
     with open(source, "rb") as fh:
         header = fh.read(100)
     wal = Path(str(source) + "-wal")
-    if header[18:20] == b"\x02\x02" and not wal.exists() and not source_complete:
+    wal_present = wal.exists() and wal.stat().st_size >= 32  # shorter than a WAL header = no WAL content
+    if header[18:20] == b"\x02\x02" and not wal_present and not source_complete:
         # WAL mode: a copy of the main file alone may miss committed transactions.
         raise LedgerUnavailable("migration_source_wal_mode_without_wal_file")
     private = Path(tempfile.mkdtemp(prefix="poster-migrate-src-"))
-    shutil.copyfile(source, private / "source.sqlite3")
-    if wal.exists():
-        shutil.copyfile(wal, private / "source.sqlite3-wal")
+    try:
+        shutil.copyfile(source, private / "source.sqlite3")
+        if wal_present:
+            shutil.copyfile(wal, private / "source.sqlite3-wal")
+    except BaseException:
+        shutil.rmtree(private, ignore_errors=True)
+        raise
     return private / "source.sqlite3"
 
 
