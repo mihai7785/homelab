@@ -733,3 +733,47 @@ class ReviewRound2Test(ScheduledCase):
         self.poster.process_withdrawals_while_unreconciled()
         self.poster.process_withdrawals_while_unreconciled()
         self.assertEqual(self.ledger.attempts()[0].state, "withdrawn")
+
+
+class NullScheduleTest(PosterTestCase):
+    """JSON null scheduled_at means immediate, exactly like an absent key."""
+
+    def write_ig(self, text=IG_TEXT, **meta):
+        self.repo.write_draft(IG_ID, "instagram", "feed_post", text, "media.jpg", IG_JPEG, meta=meta)
+
+    def rejections(self):
+        return self.ledger._conn.execute("SELECT draft_id, content_hash FROM rejections").fetchall()
+
+    def test_validation_rejection_is_not_terminal_and_corrected_commit_gets_card(self):
+        self.write_ig(scheduled_at="2027-01-15T12:00:00Z")
+        self.repo.commit_and_push("agent: bad time")
+        self.start(DRY_RUN)
+        self.poster.poll_git()
+        self.assertEqual(self.tg.decision_cards(IG_ID), [])
+        self.assertEqual([e["code"] for e in self.events("draft_rejected")], ["scheduled_at_utc_designator"])
+        self.assertEqual(self.rejections(), [])
+        self.write_ig(text=b"Automatizare revizuita #focalabs\n", scheduled_at=None)
+        self.repo.commit_and_push("agent: immediate, revised caption")
+        self.poster.poll_git()
+        self.assertEqual([e["code"] for e in self.events("draft_rejected")], ["scheduled_at_utc_designator"])
+        card = self.tg.latest_card(IG_ID)
+        self.assertIsNotNone(self.tg.button(card, "p"))
+        issued = self.events("card_issued")
+        self.assertEqual([(e["draft_id"], e["card_kind"], e["scheduled_at"]) for e in issued],
+                         [(IG_ID, "publish", None)])
+        self.assertEqual(self.cloud.calls, [])
+
+    def test_human_reject_stays_terminal_when_absent_schedule_is_rewritten_as_null(self):
+        self.write_ig()
+        self.repo.commit_and_push("agent: immediate")
+        self.start(DRY_RUN)
+        self.poster.poll_git()
+        self.press(IG_ID, "r")
+        self.assertEqual(len(self.rejections()), 1)
+        self.write_ig(scheduled_at=None)
+        self.repo.commit_and_push("agent: explicit null")
+        self.poster.poll_git()
+        self.assertEqual(self.events("draft_rejected"), [])
+        self.assertEqual(len(self.tg.decision_cards(IG_ID)), 1)
+        self.assertEqual([e["reason"] for e in self.events("card_not_issued")], ["version_rejected"])
+        self.assertEqual(self.cloud.calls, [])

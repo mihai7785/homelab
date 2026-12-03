@@ -216,7 +216,7 @@ def load_draft(git: GitBackend, commit: str, draft_id: str) -> Optional[DraftPac
     if meta["status"] != APPROVED_STATUS:
         return None
     scheduled_at = scheduled_utc = None
-    if "scheduled_at" in meta:
+    if meta.get("scheduled_at") is not None:  # absent or JSON null: immediate
         try:
             schedule = parse_scheduled_at(meta["scheduled_at"])
         except ScheduleError as exc:

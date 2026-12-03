@@ -10,10 +10,13 @@ suprascrierilor explicite din secțiunea v2**. Data propunerii: 2026-12-03.
 
 ### Contractul `meta.json` și ora României
 
-- `scheduled_at` este opțional. Absent înseamnă exact comportamentul v1:
-  apăsarea „Publică” execută imediat verificarea și apoi publicarea. Prezent,
-  este un șir ISO 8601 cu dată, oră și offset numeric explicit, de exemplu
-  `2026-12-05T10:00:00+02:00`. **Nu** accepta `null`, timestamp fără offset,
+- `scheduled_at` este opțional. Absent sau `null` JSON înseamnă exact
+  comportamentul v1: apăsarea explicită „Publică” execută imediat verificarea
+  și apoi publicarea. Absent și `null` au același hash canonic (ambele folosesc
+  marcajul de absență); trecerea la sau de la o valoare non-null schimbă
+  hash-ul. O valoare non-null trebuie să fie un șir ISO 8601 valid cu dată, oră
+  și offset numeric explicit, de exemplu `2026-12-05T10:00:00+02:00`. **Nu**
+  accepta șiruri malformate, tipuri non-șir, timestamp fără offset,
   `Z`/UTC ca oră locală ori fus furnizat de draft. Zona de interpretare este
   **întotdeauna `Europe/Bucharest`** (IANA tzdata); offsetul `+02:00`/`+03:00`
   trebuie să corespundă exact acelei zone la instantul declarat. Normalizează
