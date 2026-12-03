@@ -11,9 +11,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .canonical import content_hash
+from .canonical import content_hash, content_hash_v2
 from .gitrepo import BlobTooLarge, GitBackend, TreeEntry
 from .media import MediaError, MediaInfo, inspect
+from .schedule import ScheduleError, parse_scheduled_at
 
 TELEGRAM_DOCUMENT_LIMIT = 50_000_000  # sendDocument: "up to 50 MB"
 MAX_META_BYTES = 64 * 1024
@@ -72,8 +73,11 @@ class DraftPackage:
     meta_blob: str
     text_blob: str
     media_blob: str
-    content_hash: str
+    content_hash: str                       # v2 canonical hash: binds scheduled_at too
     approved_by_hint: Optional[str] = None
+    scheduled_at: Optional[str] = None      # exact meta.json string; None = immediate (v1 behaviour)
+    scheduled_utc: Optional[float] = None
+    legacy_hash: Optional[str] = None       # v1 hash of the same bytes, only to honour v1 ledger decisions
 
     @property
     def spec(self) -> FormatSpec:
@@ -211,6 +215,13 @@ def load_draft(git: GitBackend, commit: str, draft_id: str) -> Optional[DraftPac
         raise DraftRejected("meta_too_large") from None
     if meta["status"] != APPROVED_STATUS:
         return None
+    scheduled_at = scheduled_utc = None
+    if "scheduled_at" in meta:
+        try:
+            schedule = parse_scheduled_at(meta["scheduled_at"])
+        except ScheduleError as exc:
+            raise DraftRejected(exc.code) from None
+        scheduled_at, scheduled_utc = schedule.original, schedule.utc
     platform, fmt = meta["platform"], meta["format"]
     spec = FORMATS.get((platform, fmt))
     if spec is None:
@@ -240,8 +251,10 @@ def load_draft(git: GitBackend, commit: str, draft_id: str) -> Optional[DraftPac
         text_file=text_file, media_file=media_file, text=text, media=media, media_info=info,
         source_commit=commit, meta_blob=meta_entry.oid, text_blob=text_entry.oid,
         media_blob=media_entry.oid,
-        content_hash=content_hash(draft_id, platform, fmt, media_file, text, media),
+        content_hash=content_hash_v2(draft_id, platform, fmt, media_file, scheduled_at, text, media),
         approved_by_hint=meta.get("approved_by"),
+        scheduled_at=scheduled_at, scheduled_utc=scheduled_utc,
+        legacy_hash=content_hash(draft_id, platform, fmt, media_file, text, media),
     )
 
 
