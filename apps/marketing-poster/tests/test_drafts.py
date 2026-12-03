@@ -86,7 +86,7 @@ class DraftContractTest(unittest.TestCase):
             self.assertEqual(self.rejected_code("m1"), code, raw[:30])
 
     def test_unsupported_formats(self):
-        self.repo.write_draft("u1", "facebook", "reel", b"x", "media.mp4", make_mp4(5))
+        self.repo.write_draft("u1", "facebook", "video", b"x", "media.mp4", make_mp4(5))  # feed video: separate contract
         self.assertEqual(self.rejected_code("u1"), "unsupported_format")
         self.repo.write_draft("u2", "instagram", "story", b"x", "media.jpg", make_jpeg())
         self.assertEqual(self.rejected_code("u2"), "unsupported_format")

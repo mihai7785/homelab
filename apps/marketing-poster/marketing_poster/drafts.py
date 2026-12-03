@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from .canonical import content_hash, content_hash_v2
 from .gitrepo import BlobTooLarge, GitBackend, TreeEntry
-from .media import MediaError, MediaInfo, inspect
+from .media import MediaError, MediaInfo, inspect, video_profile
 from .schedule import ScheduleError, parse_scheduled_at
 
 TELEGRAM_DOCUMENT_LIMIT = 50_000_000  # sendDocument: "up to 50 MB"
@@ -36,9 +36,18 @@ class FormatSpec:
     max_media_bytes: int
     caption_max_chars: int
     label: str
+    min_duration: float = 3.0
+    max_duration: float = 900.0
+    reel_profile: bool = False   # sample-table probe: 9:16 portrait, size, fps, codecs
+    audience: Optional[str] = None
 
 
-# The only v1 formats. Anything else is rejected explicitly.
+# Facebook Page Reel bounds (Meta Reels Publishing API guide, 30 July 2026).
+FB_REEL_MIN_WIDTH, FB_REEL_MIN_HEIGHT = 540, 960
+FB_REEL_MIN_FPS, FB_REEL_MAX_FPS = 23.97, 60.0   # 24-60 fps; 24000/1001 NTSC rounding admitted
+FB_REEL_ASPECT, FB_REEL_ASPECT_TOLERANCE = 9 / 16, 0.01
+
+# The only supported formats. Anything else is rejected explicitly.
 FORMATS: Dict[Tuple[str, str], FormatSpec] = {
     ("facebook", "feed_post"): FormatSpec(
         "image", ("image/jpeg", "image/png"), 10_000_000, 63_206,
@@ -49,6 +58,11 @@ FORMATS: Dict[Tuple[str, str], FormatSpec] = {
     ("instagram", "reel"): FormatSpec(
         "video", ("video/mp4",), TELEGRAM_DOCUMENT_LIMIT, 2_200,
         "Instagram — Reel (MP4 + caption)"),
+    # Caption cap deliberately conservative (Meta documents none for Page Reels).
+    ("facebook", "reel"): FormatSpec(
+        "video", ("video/mp4",), TELEGRAM_DOCUMENT_LIMIT, 2_200,
+        "Facebook Page FocaLabs — Reel (MP4 + descriere)",
+        max_duration=90.0, reel_profile=True, audience="Public"),
 }
 
 
@@ -191,9 +205,27 @@ def validate_media(media: bytes, media_file: str, platform: str, spec: FormatSpe
         if info.components not in (1, 3):
             raise DraftRejected("jpeg_colorspace_not_supported")
     if info.mime == "video/mp4":
-        if not 3.0 <= info.duration_seconds <= 900.0:
+        if not spec.min_duration <= info.duration_seconds <= spec.max_duration:
             raise DraftRejected("reel_duration_out_of_range")
+        if spec.reel_profile:
+            info = replace(info, video=_reel_profile(media))
     return info
+
+
+def _reel_profile(media: bytes):
+    try:
+        profile = video_profile(media)
+    except MediaError as exc:
+        raise DraftRejected(exc.code) from None
+    if profile.width >= profile.height:
+        raise DraftRejected("reel_not_portrait")
+    if abs(profile.width / profile.height - FB_REEL_ASPECT) > FB_REEL_ASPECT_TOLERANCE:
+        raise DraftRejected("reel_aspect_not_9_16")
+    if profile.width < FB_REEL_MIN_WIDTH or profile.height < FB_REEL_MIN_HEIGHT:
+        raise DraftRejected("reel_resolution_too_low")
+    if not FB_REEL_MIN_FPS <= profile.fps <= FB_REEL_MAX_FPS:
+        raise DraftRejected("reel_frame_rate_out_of_range")
+    return profile
 
 
 def load_draft(git: GitBackend, commit: str, draft_id: str) -> Optional[DraftPackage]:

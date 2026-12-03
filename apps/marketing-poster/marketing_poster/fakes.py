@@ -11,7 +11,7 @@ import itertools
 import json
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from .http import HttpResponse, TransportError, decode_multipart
@@ -106,6 +106,9 @@ class Call:
     host: str
     path: str
     mutating_meta: bool
+    url: str = ""
+    headers: Dict[str, str] = field(default_factory=dict, repr=False)
+    body: bytes = field(default=b"", repr=False)
 
 
 class FakeCloud:
@@ -131,6 +134,17 @@ class FakeCloud:
         self.modified: Dict[str, float] = {}
         self.clock = time.time
         self.publish_extra: Dict[str, Any] = {}  # extra fields in the media_publish response
+        # Facebook Page Reels (video_reels start/upload/finish), knobs for tests.
+        self.videos: Dict[str, Dict[str, Any]] = {}
+        self.reel_forms: List[Dict[str, str]] = []
+        self.reel_start_response = None      # optional callable(video_id) -> dict body
+        self.reel_processing = "complete"    # processing_phase after the binary upload
+        self.reel_publish_status = "complete"  # publishing_phase after finish
+        self.reel_finish_success = True
+        self.reel_description_override: Optional[str] = None
+        self.reel_privacy = "EVERYONE"
+        self.reel_status_unavailable = False
+        self.reel_upload_success = True
 
     def mutating_meta_calls(self) -> List[Call]:
         return [c for c in self.calls if c.mutating_meta]
@@ -145,7 +159,8 @@ class FakeCloud:
     def request(self, method, url, headers=None, body=None, timeout=30.0) -> HttpResponse:
         parts = urllib.parse.urlsplit(url)
         host, path = parts.hostname, parts.path
-        call = Call(method, host, path, host in (GRAPH, RUPLOAD) and method != "GET")
+        call = Call(method, host, path, host in (GRAPH, RUPLOAD) and method != "GET", url=url,
+                    headers=dict(headers or {}), body=body or b"")
         self.calls.append(call)
         if self.on_request:
             self.on_request(call)
@@ -169,6 +184,8 @@ class FakeCloud:
             return self._json(500, {"error": {"code": 2, "is_transient": True}})
         if mode == "http400":
             return self._json(400, {"error": {"code": 100, "error_subcode": 2207026}})
+        if mode == "rate_limited":
+            return self._json(400, {"error": {"code": 32, "message": "Page request limit reached"}})
         result = effect()
         if mode == "timeout_after_effect":
             raise TransportError(GRAPH, True, "timeout")
@@ -186,6 +203,8 @@ class FakeCloud:
                 if self.identity_unavailable:
                     return self._json(500, {"error": {"code": 2, "is_transient": True}})
                 return self._json(200, {"id": self.page_id, "instagram_business_account": {"id": self.identity_ig}})
+            if obj in self.videos:
+                return self._video_get(obj, query)
             if obj in self.containers:
                 return self._json(200, {"status_code": self.containers[obj]["status"], "id": obj})
             for p in self.published:
@@ -206,6 +225,8 @@ class FakeCloud:
                                        "caption": form["caption"].decode(), "published": form["published"].decode()})
                 return self._json(200, {"id": pid, "post_id": f"{self.page_id}_{pid}"})
             return self._behave("fb_photo", effect)
+        if segs == [self.page_id, "video_reels"]:
+            return self._video_reels({k: v.decode() for k, v in form.items()}, path.strip("/").split("/")[0])
         if segs == [self.ig_user_id, "media"]:
             if form.get("media_type") == b"REELS":
                 def effect():
@@ -237,7 +258,56 @@ class FakeCloud:
             return self._behave("ig_media_publish", effect)
         return self._json(400, {"error": {"code": 100}})
 
+    def _video_reels(self, form: Dict[str, str], version: str) -> HttpResponse:
+        self.reel_forms.append(dict(form))
+        phase = form.get("upload_phase")
+        if phase == "start":
+            def effect():
+                vid = self._id()
+                self.videos[vid] = {"media": None, "upload": "not_started", "processing": "not_started",
+                                    "publishing": "not_started", "description": None, "published": False}
+                body = {"video_id": vid, "upload_url": f"https://{RUPLOAD}/video-upload/{version}/{vid}"}
+                if self.reel_start_response:
+                    body = self.reel_start_response(vid)
+                return self._json(200, body)
+            return self._behave("fb_reel_start", effect)
+        if phase == "finish":
+            vid = form.get("video_id", "")
+
+            def effect():
+                v = self.videos.get(vid)
+                if not v or v["processing"] != "complete" or form.get("video_state") != "PUBLISHED":
+                    return self._json(400, {"error": {"code": 100}})
+                v["publishing"] = self.reel_publish_status
+                if self.reel_publish_status == "complete":
+                    v.update(published=True, description=form.get("description"))
+                    self.published.append({"id": vid, "kind": "fb_reel", "media": v["media"],
+                                           "caption": form.get("description")})
+                return self._json(200, {"success": self.reel_finish_success})
+            return self._behave("fb_reel_finish", effect)
+        return self._json(400, {"error": {"code": 100}})
+
+    def _video_get(self, vid: str, query: str) -> HttpResponse:
+        if self.reel_status_unavailable:
+            return self._json(500, {"error": {"code": 2, "is_transient": True}})
+        v = self.videos[vid]
+        fields = urllib.parse.parse_qs(query).get("fields", [""])[0].split(",")
+        video_status = "error" if "error" in (v["upload"], v["processing"]) else \
+            ("ready" if v["processing"] == "complete" else "processing")
+        full = {"id": vid,
+                "status": {"video_status": video_status, "uploading_phase": {"status": v["upload"]},
+                           "processing_phase": {"status": v["processing"]},
+                           "publishing_phase": {"status": v["publishing"]}},
+                "published": v["published"],
+                "description": self.reel_description_override if self.reel_description_override is not None
+                else v["description"],
+                "permalink_url": f"https://www.facebook.com/reel/{vid}",
+                "privacy": {"value": self.reel_privacy}}
+        return self._json(200, {k: full[k] for k in ["id"] + fields if k in full})
+
     def _rupload(self, path, headers, body) -> HttpResponse:
+        if path.startswith("/video-upload/"):
+            return self._video_upload(path, headers, body)
         cid = path.rstrip("/").split("/")[-1]
         if not headers.get("authorization", "").startswith("OAuth ") or headers.get("offset") != "0" \
                 or headers.get("file_size") != str(len(body)) or cid not in self.containers:
@@ -247,6 +317,19 @@ class FakeCloud:
             self.containers[cid].update(media=body, status=self.container_final_status)
             return self._json(200, {"success": True})
         return self._behave("ig_reel_upload", effect)
+
+    def _video_upload(self, path, headers, body) -> HttpResponse:
+        segs = path.strip("/").split("/")
+        vid = segs[-1] if len(segs) == 3 else ""
+        if not headers.get("authorization", "").startswith("OAuth ") or headers.get("offset") != "0" \
+                or headers.get("file_size") != str(len(body)) or vid not in self.videos:
+            return self._json(400, {"error": {"code": 100}})
+
+        def effect():
+            v = self.videos[vid]
+            v.update(media=body, upload="complete", processing=self.reel_processing)
+            return self._json(200, {"success": self.reel_upload_success})
+        return self._behave("fb_reel_upload", effect)
 
     # -- R2 -----------------------------------------------------------------
     def _r2(self, method, path, query, headers, body) -> HttpResponse:
