@@ -40,9 +40,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: poster
-          # Local-only amd64 image computed from the merged poster source by
-          # apps/marketing-poster/build-local.sh. NOT built/imported yet: import
-          # on k3s-server-01 at the approved gate before this manifest syncs.
+          # Local-only amd64 image already imported on k3s-server-01.
+          # Keep this pin unchanged for the live configuration switch.
           # ENTRYPOINT/CMD come from the image (tini + python -m marketing_poster run).
           image: localhost/marketing-poster:v1-8e07d8da3e567019
           imagePullPolicy: Never
@@ -58,9 +57,20 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
-          # DRY-RUN only: no Meta or R2 variables, Secrets or volumes exist here.
+          # Merge only after policy is public, credentials are present and Meta is Live.
+          # This merge is the actual live-mode switch; do not merge early.
           env:
-            - { name: POSTER_MODE, value: dry-run }
+            - { name: POSTER_MODE, value: live }
+            - { name: POSTER_GRAPH_API_VERSION, value: v24.0 }
+            - { name: POSTER_FB_PAGE_ID, valueFrom: { secretKeyRef: { name: marketing-poster-meta, key: fb-page-id } } }
+            - { name: POSTER_IG_USER_ID, valueFrom: { secretKeyRef: { name: marketing-poster-meta, key: ig-user-id } } }
+            - { name: POSTER_LIVE_ACK, valueFrom: { secretKeyRef: { name: marketing-poster-meta, key: live-ack } } }
+            - { name: POSTER_META_TOKEN_FILE, value: /run/secrets/meta/token }
+            - { name: POSTER_R2_BUCKET, value: focalabs-poster-ig-temp }
+            - { name: POSTER_R2_ENDPOINT, valueFrom: { secretKeyRef: { name: marketing-poster-r2, key: endpoint } } }
+            - { name: POSTER_R2_PUBLIC_BASE_URL, valueFrom: { secretKeyRef: { name: marketing-poster-r2, key: public-base-url } } }
+            - { name: POSTER_R2_ACCESS_KEY_ID_FILE, value: /run/secrets/r2/access-key-id }
+            - { name: POSTER_R2_SECRET_ACCESS_KEY_FILE, value: /run/secrets/r2/secret-access-key }
             - { name: POSTER_DATA_DIR, value: /data }
             - { name: POSTER_GIT_REMOTE, value: "git@github.com:mihai7785/focalabs-marketing.git" }
             - { name: POSTER_GIT_SSH_KEY_FILE, value: /run/secrets/git/id_ed25519 }
@@ -76,6 +86,8 @@ spec:
             - { name: data, mountPath: /data }
             - { name: tmp, mountPath: /tmp }
             - { name: telegram, mountPath: /run/secrets/telegram, readOnly: true }
+            - { name: meta, mountPath: /run/secrets/meta, readOnly: true }
+            - { name: r2, mountPath: /run/secrets/r2, readOnly: true }
             - { name: git-key, mountPath: /run/secrets/git, readOnly: true }
             - { name: github-known-hosts, mountPath: /run/config/github, readOnly: true }
       volumes:
@@ -94,6 +106,19 @@ spec:
             defaultMode: 288
             items:
               - { key: bot-token, path: bot-token }
+        - name: meta
+          secret:
+            secretName: marketing-poster-meta
+            defaultMode: 288
+            items:
+              - { key: token, path: token }
+        - name: r2
+          secret:
+            secretName: marketing-poster-r2
+            defaultMode: 288
+            items:
+              - { key: access-key-id, path: access-key-id }
+              - { key: secret-access-key, path: secret-access-key }
         - name: git-key
           secret:
             secretName: marketing-poster-git
