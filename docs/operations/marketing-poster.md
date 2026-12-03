@@ -1,6 +1,138 @@
-# Marketing poster — specificație propusă (v1)
+# Marketing poster — v1 în funcțiune; v2 programare propusă
 
-**Stare:** specificație aprobată și actualizată cu deciziile finale ale lui Mihai (2026-12-02); implementarea v1 este în `apps/marketing-poster/` (cod + teste offline, **DRY-RUN implicit**). Nu este autorizație de deploy, de acces Meta, de creare bucket/token R2 sau de cheie deploy. **Data:** 2026-12-02.
+**Stare:** secțiunea v2 de mai jos este o propunere pentru review; nu schimbă
+serviciul live și nu autorizează merge, build/import de imagine, migrarea
+ledgerului sau publicarea vreunei postări. Mihai face merge-urile. Restul
+documentului descrie contractul v1 deja implementat, **cu excepția
+suprascrierilor explicite din secțiunea v2**. Data propunerii: 2026-12-03.
+
+## V2 — programare legată de aprobarea umană
+
+### Contractul `meta.json` și ora României
+
+- `scheduled_at` este opțional. Absent înseamnă exact comportamentul v1:
+  apăsarea „Publică” execută imediat verificarea și apoi publicarea. Prezent,
+  este un șir ISO 8601 cu dată, oră și offset numeric explicit, de exemplu
+  `2026-12-05T10:00:00+02:00`. **Nu** accepta `null`, timestamp fără offset,
+  `Z`/UTC ca oră locală ori fus furnizat de draft. Zona de interpretare este
+  **întotdeauna `Europe/Bucharest`** (IANA tzdata); offsetul `+02:00`/`+03:00`
+  trebuie să corespundă exact acelei zone la instantul declarat. Normalizează
+  pentru comparații și timer la UTC, dar păstrează șirul original în pachetul
+  aprobat. Respinge explicit orele locale inexistente la trecerea la ora de
+  vară; la ora repetată de toamnă, offsetul distinge cele două instante
+  (`03:30+03:00` vs `03:30+02:00`). Date/offseturi invalide nu produc card
+  cu buton de aprobare. Ziua săptămânii se calculează, nu se copiază din text:
+  5 decembrie **2026 este sâmbătă**.
+- Digestul canonic v2 are un domeniu nou față de v1, cu câmpul `scheduled_at`
+  încadrat cu lungime: octeții UTF-8 exacți ai șirului sau un marker distinct
+  pentru absență. Include în continuare identitatea draftului, platforma,
+  formatul, numele media și octeții exacți ai textului și media. Orice editare
+  a textului, media ori **orice schimbare de `scheduled_at`**, inclusiv o
+  rescriere echivalentă temporal, schimbă aprobarea. Salvează în snapshotul
+  imutabil șirul și instantul UTC calculate, plus revizia Git/bloburile;
+  recalculează hash-ul și revalidează versiunea curentă înainte de orice
+  apel Meta. Nu reutiliza hash-uri/carduri v1 pentru autorizarea v2.
+
+### Card, aprobarea slotului și retragerea
+
+- Cardul afișează data locală completă, ziua săptămânii, ora și zona:
+  `Programat: sâmbătă 5 dec 2026, 10:00 (Europe/Bucharest, UTC+02:00)`.
+  Include în continuare media/textul integral, destinația, hash-ul, revizia
+  și butoanele cu nonce opace legate de utilizator/chat/mesaj și versiune.
+  Pentru o oră viitoare, „Publică” **aprobă acel slot**, nu face apel Meta
+  acum. Persistă tranzacțional `scheduled` cu `draft_id`, hash v2, sursă,
+  instant UTC, snapshot și dovada callbackului; rezervă slotul unic per
+  `draft_id`, trimite confirmarea cu ora locală și oferă „Retrage” legat de
+  aceeași încercare. Nu pune media în R2 înainte de ora de execuție.
+- „Retrage” este disponibil pentru o încercare programată încă nepublicată,
+  numai pentru Mihai prin callback nou, one-shot. În aceeași tranzacție
+  marchează încercarea `withdrawn`, eliberează slotul și blochează
+  **reemiterea automată pentru acel `draft_id`**, inclusiv după un commit nou;
+  dezactivează butonul și confirmă anularea fără card de înlocuire. Un viitor
+  rearm explicit cere o acțiune/decizie nouă a lui Mihai, nu o editare în
+  repo. Dacă `publishing`, `published` ori `outcome_unknown` există deja,
+  retragerea este refuzată; nu promite oprirea unui apel Meta deja transmis.
+- Dacă `scheduled_at <= now` **la emiterea sau apăsarea cardului**, nu îl
+  programa și nu publica automat. Cardul spune clar că ora a trecut și oferă
+  **„Publică acum”** (aprobare nouă, explicită, pentru publicare imediată
+  după reverificări) sau „Retrage”; vechiul „Publică” nu se convertește tacit
+  în „Publică acum”. Dacă ora trece în timp ce cardul este deschis, callbackul
+  „Publică” este refuzat fără efect și se emite un card corect, cu aceleași
+  două alegeri. `scheduled_at` rămâne parte din digest chiar și pe calea
+  „Publică acum”.
+
+### Ceas, modificări, execuție și recuperare
+
+- Timerul persistent se bazează pe instantul UTC al slotului aprobat, nu pe
+  offsetul curent al hostului. Cât timp procesul este activ și Git/ledgerul
+  funcționează, se trezește la următorul slot (nu așteaptă un poll întreg)
+  și procesează cel mult o încercare pentru acel `draft_id`. Înainte de
+  primul apel Meta face refetch/reconciliere completă `origin/main` și
+  `poster-results`, verifică statusul `aprobat`, hash-ul v2 și snapshotul,
+  apoi trece atomic `scheduled -> publishing`. Doar atunci încarcă media
+  temporară R2 dacă este necesar. O schimbare de commit nelegată de pachet
+  poate impune revalidare conservatoare, dar **nu** publică pe baza unui
+  checkout vechi sau a statusului din repo ca dovadă a aprobării.
+- La fiecare poll, pentru o încercare încă `scheduled`, dacă textul, media,
+  `scheduled_at` ori statusul/eligibilitatea se schimbă sau dispare, anulează
+  durabil aprobarea/slotul înainte de orice nouă emitere, dezactivează
+  „Retrage”, trimite un mesaj scurt cu `draft_id` și motivul fără conținut
+  sensibil și emite un card nou **numai dacă noua versiune este eligibilă**.
+  Același control este obligatoriu la scadență (nu doar la poll); un callback
+  vechi nu poate reprograma. Dacă noua versiune nu este eligibilă, anunță
+  anularea fără card. Dacă schimbarea are loc după primul apel Meta posibil,
+  rezultatul este ambiguu și se reconciliază manual; nu se pretinde anulare
+  retroactivă și nu există retry orb.
+- Dacă serviciul repornește când slotul este încă în viitor, păstrează
+  aprobarea și o revalidează față de Git și `poster-results` înainte de a
+  rearma timerul; ledgerul/ID-ul/PVC-ul existente rămân. Dacă ora a fost
+  **ratată în timpul opririi sau al unei erori Git/reconciliere**, nu publica
+  târziu din aprobare veche: marchează `missed`/blochează slotul, anunță
+  Mihai și cere un **nou** card „Publică acum” / „Retrage”. Nu se face
+  catch-up automat la restart sau după restabilirea rețelei. O revalidare
+  eșuată ori un rezultat extern ambiguu rămâne fail-closed. Verifică și
+  identitatea ledgerului, istoricul încercărilor și rezultatele existente
+  înainte de a procesa orice callback, inclusiv după restore PBS.
+- Migrarea ledgerului v1 (schema curentă 2) la v2 este explicită,
+  tranzacțională și testată pe o copie offline: păstrează `ledger_id`,
+  încercările/sloturile istorice, `published/` și obiectele R2; invalidează
+  cardurile v1 încă deschise, dar **nu** reprogramează sau republică un draft
+  deja publicat. Dacă schema/datele nu sunt compatibile, refuză pornirea
+  (fail-closed), fără inițializare nouă sau ștergere de PVC. Un rollout live
+  ulterior necesită backupul/planul de migrare verificat separat și PR
+  GitOps cu imaginea v2 construită/importată înainte de merge; PR-ul de cod
+  nu schimbă manifestul live.
+- Rezultatele **publicărilor efective** continuă să fie scrise exclusiv în
+  `poster-results:published/<draft_id>.json`, fără PR per postare. O aprobare
+  programată, anulată sau retrasă fără apel Meta se înregistrează în ledger
+  și audit/Telegram, nu se falsifică drept `published`; păstrează contractul
+  pentru publicări, `outcome_unknown`, deduplicarea per draft și reconcilierea.
+
+### Teste v2 înainte de orice rollout
+
+- TDD offline, cu ceas și Git/Telegram/Meta/R2 simulate: absent = imediat;
+  programare viitoare = card/confirmare fără apel Meta/R2 până la scadență;
+  o singură publicare la slot după revalidare; toate formele ISO invalide,
+  ziua săptămânii, ora de vară inexistentă și ora repetată cu ambele offseturi.
+- Modificări separate ale textului, media și `scheduled_at` **după aprobare**:
+  vechea încercare este anulată, zero apeluri Meta, mesaj de anulare și un
+  singur card nou pentru versiunea eligibilă; fără card când e retrasă din
+  eligibilitate. Testează și schimbarea între ultimul poll și scadență.
+- „Retrage” valid/fals/duplicat/concurent cu scadența, lipsa cardului de
+  înlocuire chiar după commit nou, ora deja trecută la emitere/callback,
+  downtime la scadență, restart înainte de scadență, Git indisponibil,
+  migrarea pe copia ledgerului v1 cu ID păstrat și publicări istorice
+  nereemise. În dry-run, exercită aceleași tranziții fără **niciun** apel
+  Meta/R2 ori scriere în `poster-results`; nu folosi postări reale în teste.
+
+---
+
+## Contractul v1 păstrat (istoric; v2 suprascrie programarea)
+
+**Stare v1:** specificație aprobată 2026-12-02, implementată în
+`apps/marketing-poster/` și instalată ulterior în `live`. Referințele de mai
+jos la „fără programare” și „DRY-RUN implicit” descriu doar v1, nu sunt
+instrucțiuni de rollout v2.
 
 ## Scop și granițe
 
