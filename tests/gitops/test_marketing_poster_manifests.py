@@ -1,4 +1,4 @@
-"""Static checks for the marketing-poster DRY-RUN GitOps manifests.
+"""Static checks for the marketing-poster live GitOps manifests.
 
 Run: python3 -m unittest discover -s tests/gitops
 Needs PyYAML (fails, not skips, without it). Proves only what the YAML says,
@@ -155,21 +155,33 @@ class MarketingPosterManifests(unittest.TestCase):
         self.assertEqual(self.pod["dnsConfig"]["nameservers"], ["1.1.1.1", "1.0.0.1"])
         self.assertNotIn("searches", self.pod["dnsConfig"])
 
-    def test_env_dry_run_without_meta_or_r2(self):
+    def test_env_live_requires_secret_bound_ids_and_files(self):
         env = {e["name"]: e for e in self.container["env"]}
-        self.assertEqual(env["POSTER_MODE"]["value"], "dry-run")
+        self.assertEqual(env["POSTER_MODE"]["value"], "live")
+        self.assertEqual(env["POSTER_GRAPH_API_VERSION"]["value"], "v24.0")
+        self.assertEqual(env["POSTER_R2_BUCKET"]["value"], "focalabs-poster-ig-temp")
+        for name, secret, key in (
+            ("POSTER_FB_PAGE_ID", "marketing-poster-meta", "fb-page-id"),
+            ("POSTER_IG_USER_ID", "marketing-poster-meta", "ig-user-id"),
+            ("POSTER_LIVE_ACK", "marketing-poster-meta", "live-ack"),
+            ("POSTER_R2_ENDPOINT", "marketing-poster-r2", "endpoint"),
+            ("POSTER_R2_PUBLIC_BASE_URL", "marketing-poster-r2", "public-base-url"),
+            ("POSTER_TELEGRAM_ALLOWED_USER_ID", "marketing-poster-telegram", "allowed-user-id"),
+            ("POSTER_TELEGRAM_ALLOWED_CHAT_ID", "marketing-poster-telegram", "allowed-chat-id"),
+        ):
+            self.assertNotIn("value", env[name], "account IDs and URLs do not belong in Git")
+            self.assertEqual(env[name]["valueFrom"]["secretKeyRef"], {"name": secret, "key": key})
+        for name, path in (
+            ("POSTER_META_TOKEN_FILE", "/run/secrets/meta/token"),
+            ("POSTER_R2_ACCESS_KEY_ID_FILE", "/run/secrets/r2/access-key-id"),
+            ("POSTER_R2_SECRET_ACCESS_KEY_FILE", "/run/secrets/r2/secret-access-key"),
+            ("POSTER_TELEGRAM_TOKEN_FILE", "/run/secrets/telegram/bot-token"),
+            ("POSTER_GIT_SSH_KEY_FILE", "/run/secrets/git/id_ed25519"),
+            ("POSTER_GIT_KNOWN_HOSTS_FILE", "/run/config/github/known_hosts"),
+        ):
+            self.assertEqual(env[name]["value"], path)
         self.assertEqual(env["POSTER_DATA_DIR"]["value"], "/data")
         self.assertEqual(env["POSTER_GIT_REMOTE"]["value"], "git@github.com:mihai7785/focalabs-marketing.git")
-        self.assertEqual(env["POSTER_GIT_SSH_KEY_FILE"]["value"], "/run/secrets/git/id_ed25519")
-        self.assertEqual(env["POSTER_GIT_KNOWN_HOSTS_FILE"]["value"], "/run/config/github/known_hosts")
-        self.assertEqual(env["POSTER_TELEGRAM_TOKEN_FILE"]["value"], "/run/secrets/telegram/bot-token")
-        for name, key in (("POSTER_TELEGRAM_ALLOWED_USER_ID", "allowed-user-id"),
-                          ("POSTER_TELEGRAM_ALLOWED_CHAT_ID", "allowed-chat-id")):
-            self.assertNotIn("value", env[name], "no IDs in Git")
-            self.assertEqual(env[name]["valueFrom"]["secretKeyRef"],
-                             {"name": "marketing-poster-telegram", "key": key})
-        for name in env:
-            self.assertFalse(any(t in name for t in ("META", "R2", "FB_", "IG_", "LIVE", "GRAPH")), name)
         self.assertNotIn("envFrom", self.container)
 
     def test_volumes_and_secret_modes(self):
@@ -181,8 +193,11 @@ class MarketingPosterManifests(unittest.TestCase):
         self.assertIn("sizeLimit", vols["tmp"]["emptyDir"])
         self.assertEqual(mounts["tmp"]["mountPath"], "/tmp")
         secrets = {v["secret"]["secretName"]: v for v in vols.values() if "secret" in v}
-        self.assertEqual(set(secrets), {"marketing-poster-telegram", "marketing-poster-git"})
-        expected_items = {"marketing-poster-telegram": ["bot-token"], "marketing-poster-git": ["id_ed25519"]}
+        self.assertEqual(set(secrets), {"marketing-poster-telegram", "marketing-poster-git",
+                                        "marketing-poster-meta", "marketing-poster-r2"})
+        expected_items = {"marketing-poster-telegram": ["bot-token"], "marketing-poster-git": ["id_ed25519"],
+                          "marketing-poster-meta": ["token"],
+                          "marketing-poster-r2": ["access-key-id", "secret-access-key"]}
         for name, vol in secrets.items():
             self.assertEqual(vol["secret"]["defaultMode"], 0o440)
             self.assertEqual([i["key"] for i in vol["secret"]["items"]], expected_items[name])
