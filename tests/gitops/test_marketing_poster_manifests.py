@@ -6,6 +6,7 @@ not runtime isolation.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INFRA = ROOT / "infrastructure" / "marketing-poster"
 APP = ROOT / "gitops" / "apps" / "marketing-poster.yaml"
 NS = "marketing-poster"
-IMAGE = "localhost/marketing-poster:v1-8e07d8da3e567019"
+IMAGE = "localhost/marketing-poster:v2-255bff9c4c692d94"
 GITHUB_KEY = ("github.com ssh-ed25519 "
               "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
 PUBLIC_EXCEPT = {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -109,13 +110,23 @@ class MarketingPosterManifests(unittest.TestCase):
         self.assertTrue(seen_dns and seen_public)
         self.assertEqual(len(allow["egress"]), 2)
 
-    def test_paused_stage_keeps_v1_image(self):
-        """The pause stage must not switch to the incompatible v2 image yet."""
-        self.assertEqual(self.container["image"], IMAGE)
+    def test_image_tag_matches_build_local_source_hash(self):
+        """Mirror build-local.sh's sha256sum-of-sha256sum source fingerprint."""
+        app = ROOT / "apps" / "marketing-poster"
+        sources = [app / "Dockerfile", app / "requirements.txt"]
+        for directory in ("marketing_poster", "tests"):
+            sources += [p for p in (app / directory).rglob("*")
+                        if p.is_file() and "__pycache__" not in p.parts]
+        listing = "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(app).as_posix()}\n"
+            for p in sorted(sources, key=lambda p: p.relative_to(app).as_posix())
+        ).encode("utf-8")
+        expected = "localhost/marketing-poster:v2-" + hashlib.sha256(listing).hexdigest()[:16]
+        self.assertEqual(self.container["image"], expected)
 
     def test_pod_hardening_and_placement(self):
         pod, c = self.pod, self.container
-        self.assertEqual(self.deploy["spec"]["replicas"], 0)
+        self.assertEqual(self.deploy["spec"]["replicas"], 1)
         self.assertEqual(self.deploy["spec"]["strategy"], {"type": "Recreate"})
         self.assertEqual(pod["nodeSelector"],
                          {"kubernetes.io/hostname": "k3s-server-01", "kubernetes.io/arch": "amd64"})
