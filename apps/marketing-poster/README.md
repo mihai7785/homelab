@@ -18,10 +18,32 @@ constructs a Meta client, never uploads to R2 and never writes `poster-results`.
 
 Anything else is rejected and reported on Telegram without a Publish button.
 
+## v2 scheduling (`scheduled_at`)
+
+Optional `meta.json` field: ISO 8601 local time with an explicit numeric offset, e.g.
+`2026-12-05T10:00:00+02:00`, always interpreted in `Europe/Bucharest` (`schedule.py`). Absent = v1
+immediate publish. `null`, naive times, `Z`, offsets that do not match Europe/Bucharest at that instant and
+the nonexistent spring-forward hour are rejected without a card; the autumn fold is told apart by the offset.
+The zone rule is embedded (deterministic) and cross-checked against IANA tzdata when the host has it.
+
+- Card: `Programat: sâmbătă 5 dec 2026, 10:00 (Europe/Bucharest, UTC+02:00)` (weekday computed).
+- Future slot: „Publică” approves that exact version and slot only; it persists a `scheduled` attempt,
+  reserves the per-draft slot and sends a one-use „Retrage” bound to the attempt. No Meta/R2 call before the slot.
+- At the slot a timer thread (independent of the Telegram long poll) refetches Git, reconciles `poster-results`,
+  claims `scheduled -> approval_received` atomically and runs the full recheck before the first mutation.
+- Text/media/`scheduled_at`/status change while `scheduled` (seen by a poll or at the slot): the attempt is
+  cancelled, „Retrage” disabled, a short notice sent and one new card issued only if the new version is eligible.
+- „Retrage” is terminal for the draft (`blocks.withdrawn_by_owner`) until `rearm-draft`; refused once claimed.
+- Past slot at card issue or at the press: only „Publică acum” (explicit immediate approval) or „Retrage”.
+  A slot missed while the service or Git was down is never published late: `missed` + alert + new card.
+- Cancelled/withdrawn/missed attempts are ledger/audit/Telegram only; `poster-results` keeps only real
+  publish outcomes. Ledger schema 3; a schema-2 ledger is refused until migrated offline (below).
+
 ## Safety properties (enforced in code and tests)
 
-- `H = SHA-256(v1 domain ‖ len‖draft_id ‖ len‖platform ‖ len‖format ‖ len‖media name ‖ len‖text bytes ‖ len‖media bytes)`,
-  8-byte big-endian lengths, no normalisation (`canonical.py`).
+- `H = SHA-256(v2 domain ‖ len‖draft_id ‖ len‖platform ‖ len‖format ‖ len‖media name ‖ len‖presence tag
+  [‖ len‖scheduled_at bytes] ‖ len‖text bytes ‖ len‖media bytes)`, 8-byte big-endian lengths, no normalisation
+  (`canonical.py`). v1 hashes never authorize a v2 approval; they are only used to honour v1 rejections.
 - Card bytes are snapshotted immutably by `H` with the Git commit and blob IDs; publishing reads the
   snapshot and re-verifies `H` (`snapshots.py`).
 - Callback: allowlisted numeric user **and** chat, same message ID, 128-bit one-use nonce (only its SHA-256
@@ -53,6 +75,9 @@ python -m marketing_poster reconcile-draft <draft_id> --resolution published|fai
 python -m marketing_poster import-results                     # adopt poster-results records after a restore
 python -m marketing_poster clear-fail-closed --reason "..."
 python -m marketing_poster allow-reissue <draft_id>           # new card after failed/dry-run attempt
+python -m marketing_poster rearm-draft <draft_id> --reason "..."   # lift an owner „Retrage” (explicit decision)
+# Offline only, on a COPY of the schema-2 ledger; never modifies the source or installs the result:
+python -m marketing_poster migrate-ledger --source /backup/poster.sqlite3 --output /work/poster-v3.sqlite3
 python -m marketing_poster r2-sweep                           # live only
 ```
 

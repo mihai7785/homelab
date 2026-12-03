@@ -620,12 +620,15 @@ class Ledger:
 
     def finish_attempt(self, attempt_id: str, state: str, *, meta_id=None, container_id=None,
                        permalink=None, error=None) -> None:
-        if state not in TERMINAL_STATES:
+        if state not in TERMINAL_STATES and state != "cancelled":
             raise ValueError("not a terminal state")
         with self.tx() as c:
             row = c.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
             if row is None or row["state"] not in ("approval_received", "publishing"):
                 raise LedgerRefusal("attempt_not_active")
+            if state == "cancelled" and row["state"] != "approval_received":
+                # Once `publishing`, a Meta call may have happened: never claim a cancellation.
+                raise LedgerRefusal("cancel_after_publishing")
             c.execute("UPDATE attempts SET state=?, meta_id=?, container_id=?, permalink=?, error=?, updated_at=? "
                       "WHERE attempt_id=?", (state, meta_id, container_id, permalink, error, self.clock(), attempt_id))
             if state in ("published", "outcome_unknown"):
@@ -755,6 +758,11 @@ class Ledger:
         return self._conn.execute("SELECT 1 FROM r2_objects WHERE object_key=?", (key,)).fetchone() is not None
 
     # -- misc -------------------------------------------------------------
+    def cards_closed_for(self, reason: str) -> List[Card]:
+        rows = self._conn.execute("SELECT * FROM cards WHERE state='invalidated' AND closed_reason=? "
+                                  "AND message_id IS NOT NULL", (reason,)).fetchall()
+        return [self._card(r) for r in rows]
+
     def first_notice(self, fingerprint: str) -> bool:
         with self.tx() as c:
             return c.execute("INSERT OR IGNORE INTO notices(fingerprint, at) VALUES (?,?)",
