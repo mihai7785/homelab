@@ -76,7 +76,9 @@ python -m marketing_poster import-results                     # adopt poster-res
 python -m marketing_poster clear-fail-closed --reason "..."
 python -m marketing_poster allow-reissue <draft_id>           # new card after failed/dry-run attempt
 python -m marketing_poster rearm-draft <draft_id> --reason "..."   # lift an owner „Retrage” (explicit decision)
-# Offline only, on a COPY of the schema-2 ledger; never modifies the source or installs the result:
+# Offline only, on a COPY of the schema-2 ledger (copy poster.sqlite3-wal too if it exists); never modifies
+# the source or installs the result. A WAL-mode copy without -wal is refused unless --source-complete
+# (service stopped cleanly, or the copy was made with `sqlite3 ... ".backup ..."`):
 python -m marketing_poster migrate-ledger --source /backup/poster.sqlite3 --output /work/poster-v3.sqlite3
 python -m marketing_poster r2-sweep                           # live only
 ```

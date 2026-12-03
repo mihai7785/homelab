@@ -18,7 +18,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import DRY_RUN, LIVE
 from .drafts import DraftPackage, DraftRejected, load_draft, safe_label, scan_drafts
@@ -92,6 +92,7 @@ class Poster:
         # so the timer thread and the Telegram loop never share a transaction.
         self._lock = threading.Lock()
         self._timer_wake = threading.Event()
+        self._early_handled: set = set()
         self._last_bucket_listing = 0.0
         # False until a whole-branch poster-results/ledger check succeeds in this
         # process: no callback is processed and no R2 object is swept before that.
@@ -138,6 +139,10 @@ class Poster:
             if attempt.state == "outcome_unknown":
                 self._say(f"⚠️ {attempt.draft_id}: publicare întreruptă, rezultat necunoscut. "
                           "Blocat până la reconciliere manuală (fără retry).")
+            elif attempt.state == "missed":
+                self._say(f"⚠️ {attempt.draft_id}: slotul programat ({self._local(attempt.scheduled_at)}) a fost "
+                          "întrerupt înainte de orice apel Meta. Nu public târziu; cer un card nou "
+                          "„Publică acum” / „Retrage”.")
         last_mode = self.ledger.get_meta("last_mode")
         if last_mode != self.mode:
             # A card shown as DRY-RUN must never publish after a switch to live (or vice versa).
@@ -146,6 +151,10 @@ class Poster:
         for attempt in self.ledger.scheduled_attempts():
             if attempt.mode != self.mode:
                 self._cancel_scheduled(attempt, "cancelled", f"mode_changed:{attempt.mode}->{self.mode}")
+            elif self._unconfirmed(attempt):
+                # Crash between the scheduling transaction and an active Retrage: the owner
+                # may never have seen a confirmation, so the slot must not run.
+                self._cancel_scheduled(attempt, "cancelled", "confirmation_unconfirmed")
             elif attempt.scheduled_utc <= self.clock():
                 # No catch-up: the slot passed while the service was down.
                 self._cancel_scheduled(attempt, "missed", "missed_while_down")
@@ -170,6 +179,13 @@ class Poster:
             self._poll_git_locked()
 
     def _poll_git_locked(self) -> None:
+        state = self._reconcile_locked(sweep=True)
+        if state is not None:
+            self._issue_locked(*state)
+
+    def _reconcile_locked(self, sweep: bool) -> Optional[Tuple[str, Dict[str, dict]]]:
+        """Fetch, rewrite checks, whole-branch poster-results reconciliation and the
+        per-poll check of scheduled approvals. None means fail-closed/unverified."""
         try:
             self.git.fetch()
         except Exception:
@@ -196,19 +212,24 @@ class Poster:
         if not self._reconciled:
             self._reconciled = True
             self.audit.event("reconciled", results_commit=results_head, main_commit=head)
-        if self.temp_host is not None:
+        if sweep and self.temp_host is not None:
             self._sweep_r2()
         if last != head:
             self._invalidate("new_revision")
             self.ledger.set_meta("last_main_commit", head)
             self.audit.event("revision_seen", commit=head, previous=last)
+        if self.ledger.fail_closed_reason():
+            return None
+        self._check_scheduled(head)
+        return head, blocking
+
+    def _issue_locked(self, head: str, blocking: Dict[str, dict]) -> None:
         for card in self.ledger.expire_cards():
             self._remove_buttons(card)
             self.audit.event("card_expired", draft_id=card.draft_id, nonce_sha256=card.nonce_sha256[:16])
         if self.ledger.fail_closed_reason():
             return
         self._flush_results()
-        self._check_scheduled(head)
         for card in self.ledger.crossed_schedule_cards():
             self._remove_buttons(card)
             self.audit.event("card_slot_time_passed", draft_id=card.draft_id, nonce_sha256=card.nonce_sha256[:16])
@@ -487,13 +508,37 @@ class Poster:
             update_id = update.get("update_id")
             if not isinstance(update_id, int):
                 continue
+            if update_id in self._early_handled:
+                self._early_handled.discard(update_id)  # a „Retrage” already handled while unreconciled
+            else:
+                try:
+                    self.handle_update(update)
+                except Exception as exc:  # noqa: BLE001
+                    self.audit.event("update_failed", update_id=update_id, error=type(exc).__name__)
+            with self._lock:
+                self.ledger.set_telegram_offset(update_id + 1)
+        return len(updates)
+
+    def process_withdrawals_while_unreconciled(self) -> int:
+        """Before reconciliation only „Retrage” callbacks are handled; the offset is
+        not advanced, so every other update stays queued for after reconciliation."""
+        with self._lock:
+            offset = self.ledger.telegram_offset()
+        handled = 0
+        for update in self.telegram.get_updates(offset, 0):
+            update_id, cq = update.get("update_id"), update.get("callback_query")
+            if not isinstance(update_id, int) or update_id in self._early_handled or not isinstance(cq, dict):
+                continue
+            data = cq.get("data")
+            if not (isinstance(data, str) and data.startswith("w:")):
+                continue
+            self._early_handled.add(update_id)
             try:
                 self.handle_update(update)
             except Exception as exc:  # noqa: BLE001
                 self.audit.event("update_failed", update_id=update_id, error=type(exc).__name__)
-            with self._lock:
-                self.ledger.set_telegram_offset(update_id + 1)
-        return len(updates)
+            handled += 1
+        return handled
 
     def handle_update(self, update: Dict[str, Any]) -> None:
         if "callback_query" in update:
@@ -535,9 +580,10 @@ class Poster:
             return
         if card.chat_id != chat_id or card.message_id != message_id:
             return self._deny(cq, "message_mismatch")
-        if not self._reconciled:
+        if not self._reconciled and action != "w":
             # Not consumed: a restored stale ledger must be detected before any card
             # (for any draft) can act, even if the first Git poll failed transiently.
+            # „Retrage” is exempt: it can only prevent a publication.
             return self._deny(cq, "not_reconciled", "Poster în sincronizare; apasă din nou după confirmare.")
         if card.mode != self.mode:
             return self._deny(cq, "card_mode_mismatch", "Card emis în alt mod; așteaptă un card nou.")
@@ -580,8 +626,16 @@ class Poster:
             self.audit.event("telegram_answer_failed", error=type(exc).__name__)
 
     # ---------------------------------------------------- scheduling (v2)
-    def _local(self, scheduled_at: Optional[str]) -> str:
-        return format_local(parse_scheduled_at(scheduled_at)) if scheduled_at else "?"
+    @staticmethod
+    def _local(scheduled_at: Optional[str]) -> str:
+        try:
+            return format_local(parse_scheduled_at(scheduled_at)) if scheduled_at else "?"
+        except Exception:  # noqa: BLE001 - e.g. a tzdata change: a notice must still go out
+            return str(scheduled_at)
+
+    def _unconfirmed(self, attempt: Attempt) -> bool:
+        wcard = self.ledger.withdraw_card_for(attempt.attempt_id)
+        return wcard is None or wcard.state != "active"
 
     def _slot_crossed(self, cq: dict, card: Card) -> None:
         """A future-slot "Publică" pressed after its time: never converted into a publication."""
@@ -730,10 +784,11 @@ class Poster:
         if not due:
             return 0
         # Fresh fetch + whole-branch poster-results reconciliation; also cancels
-        # approvals whose version changed since the last poll.
-        poll_error = None
+        # approvals whose version changed since the last poll. Card uploads, R2
+        # sweeps and result flushes wait until the due slots have run.
+        poll_error, reconciled = None, None
         try:
-            self._poll_git_locked()
+            reconciled = self._reconcile_locked(sweep=False)
         except Exception as exc:  # noqa: BLE001
             poll_error = "git_unavailable:" + type(exc).__name__
         executed = 0
@@ -751,8 +806,16 @@ class Poster:
             if problem:
                 self._cancel_scheduled(attempt, "missed", problem)
                 continue
+            if self._unconfirmed(attempt):
+                self._cancel_scheduled(attempt, "cancelled", "confirmation_unconfirmed")
+                continue
             self._execute_scheduled(attempt)
             executed += 1
+        if reconciled is not None:
+            try:
+                self._issue_locked(*reconciled)  # e.g. the one new card for a version cancelled at the slot
+            except Exception as exc:  # noqa: BLE001 - the next regular poll issues it
+                self.audit.event("post_due_issue_failed", error=type(exc).__name__)
         return executed
 
     def _execute_scheduled(self, attempt: Attempt) -> None:
@@ -799,9 +862,13 @@ class Poster:
             return TIMER_MAX_WAIT
         return max(0.0, min(TIMER_MAX_WAIT, nxt - self.clock()))
 
-    def _timer_loop(self, stop: threading.Event) -> None:
+    def _timer_loop(self, stop: threading.Event, error_wait: float = 5.0) -> None:
         while not stop.is_set():
-            wait = self.timer_tick()
+            try:
+                wait = self.timer_tick()
+            except Exception as exc:  # noqa: BLE001 - the timer thread must not die silently
+                self.audit.event("timer_error", error=type(exc).__name__)
+                wait = error_wait
             self._timer_wake.wait(wait)
             self._timer_wake.clear()
 
@@ -1014,6 +1081,10 @@ class Poster:
                 # Until reconciled, retry sooner and leave Telegram updates queued.
                 next_poll = self.clock() + (poll_seconds if self._reconciled else min(poll_seconds, 30))
             if not self._reconciled:
+                try:
+                    self.process_withdrawals_while_unreconciled()
+                except Exception as exc:  # noqa: BLE001
+                    self.audit.event("telegram_poll_failed", error=type(exc).__name__)
                 sleep(5)
                 continue
             try:

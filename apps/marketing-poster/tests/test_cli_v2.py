@@ -33,7 +33,11 @@ class MigrateLedgerCliTest(unittest.TestCase):
     def test_migrates_offline_copy_to_new_file(self):
         before = self.src.read_bytes()
         out_path = self.tmp / "migrated.sqlite3"
-        code, out, _ = run(["migrate-ledger", "--source", str(self.src), "--output", str(out_path)])
+        code, out, err = run(["migrate-ledger", "--source", str(self.src), "--output", str(out_path)])
+        self.assertEqual(code, 3)  # WAL-mode file without -wal: completeness must be asserted explicitly
+        self.assertIn("migration_source_wal_mode_without_wal_file", err)
+        code, out, _ = run(["migrate-ledger", "--source", str(self.src), "--output", str(out_path),
+                            "--source-complete"])
         self.assertEqual(code, 0)
         self.assertIn(LEDGER_ID, out)
         self.assertEqual(self.src.read_bytes(), before)

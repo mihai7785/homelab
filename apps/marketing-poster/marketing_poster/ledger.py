@@ -7,7 +7,9 @@ service stays fail-closed until an operator reconciles and initialises it.
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -574,9 +576,13 @@ class Ledger:
             cur = c.execute("UPDATE cards SET state='used', closed_reason='withdraw' WHERE nonce_sha256=? "
                             "AND state='active' AND chat_id=? AND message_id=? AND deadline>?",
                             (nonce_sha256, chat_id, message_id, self.clock()))
-            if cur.rowcount != 1:
-                return "card_unusable", None
             attempt_id = row["attempt_id"]
+            if cur.rowcount != 1:
+                # Closed because the slot was claimed: tell the owner it can no longer be stopped.
+                if row["chat_id"] == chat_id and row["message_id"] == message_id and row["closed_reason"] == "slot_due":
+                    state = c.execute("SELECT state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                    return f"refused:{state[0] if state else 'missing'}", None
+                return "card_unusable", None
             state = c.execute("SELECT state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
             if state is None or state[0] != "scheduled":
                 return f"refused:{state[0] if state else 'missing'}", None
@@ -688,7 +694,13 @@ class Ledger:
         changed = []
         with self.tx() as c:
             for row in c.execute("SELECT * FROM attempts WHERE state IN ('approval_received','publishing')").fetchall():
-                if row["state"] == "approval_received":
+                if row["state"] == "approval_received" and row["kind"] == "scheduled":
+                    # Claimed slot, provably before any Meta call: not a publish outcome (no result
+                    # record); the owner gets an explicit Publică acum/Retrage card, never a retry.
+                    c.execute("UPDATE attempts SET state='missed', error='interrupted_before_meta', updated_at=? "
+                              "WHERE attempt_id=?", (self.clock(), row["attempt_id"]))
+                    c.execute("DELETE FROM slots WHERE attempt_id=?", (row["attempt_id"],))
+                elif row["state"] == "approval_received":
                     c.execute("UPDATE attempts SET state='failed', error='interrupted_before_meta', updated_at=? "
                               "WHERE attempt_id=?", (self.clock(), row["attempt_id"]))
                     c.execute("DELETE FROM slots WHERE attempt_id=?", (row["attempt_id"],))
@@ -798,10 +810,30 @@ def _counts(conn: sqlite3.Connection) -> dict:
     return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in sorted(_REQUIRED_TABLES)}
 
 
-def migrate_v2_to_v3(source: Path, output: Path, clock=time.time, _fault=None) -> dict:
+def _private_source_copy(source: Path, source_complete: bool) -> Path:
+    """Copy the source (and its -wal, if any) into a private directory, so that
+    reading it never creates or changes files next to the source and committed
+    transactions still in the WAL are included."""
+    with open(source, "rb") as fh:
+        header = fh.read(100)
+    wal = Path(str(source) + "-wal")
+    if header[18:20] == b"\x02\x02" and not wal.exists() and not source_complete:
+        # WAL mode: a copy of the main file alone may miss committed transactions.
+        raise LedgerUnavailable("migration_source_wal_mode_without_wal_file")
+    private = Path(tempfile.mkdtemp(prefix="poster-migrate-src-"))
+    shutil.copyfile(source, private / "source.sqlite3")
+    if wal.exists():
+        shutil.copyfile(wal, private / "source.sqlite3-wal")
+    return private / "source.sqlite3"
+
+
+def migrate_v2_to_v3(source: Path, output: Path, clock=time.time, _fault=None, source_complete: bool = False) -> dict:
     """Copy a schema-2 ledger to a NEW file and migrate the copy to schema 3.
 
-    The source is opened read-only and never modified; `output` must not exist.
+    The source is never opened in place: it is copied (with its -wal) to a
+    private directory first. A WAL-mode file without -wal is refused unless the
+    operator asserts `source_complete` (clean shutdown or `sqlite3 .backup`).
+    `output` must not exist.
     ledger_id, attempts, slots (published/outcome_unknown included), blocks,
     rejections, R2 objects and notices are kept row for row; open v1 cards are
     invalidated. Everything happens in one transaction on a temporary file that
@@ -820,8 +852,13 @@ def migrate_v2_to_v3(source: Path, output: Path, clock=time.time, _fault=None) -
         if leftover.exists():
             raise LedgerUnavailable("migration_leftover_exists")
     try:
-        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+        private = _private_source_copy(source, source_complete)
+    except OSError:
+        raise LedgerUnavailable("migration_source_unreadable") from None
+    try:
+        src = sqlite3.connect(str(private), isolation_level=None)
     except sqlite3.DatabaseError:
+        shutil.rmtree(private.parent, ignore_errors=True)
         raise LedgerUnavailable("migration_source_unreadable") from None
     try:
         try:
@@ -853,6 +890,7 @@ def migrate_v2_to_v3(source: Path, output: Path, clock=time.time, _fault=None) -
             raise LedgerUnavailable("migration_source_corrupt") from None
     finally:
         src.close()
+        shutil.rmtree(private.parent, ignore_errors=True)
 
     try:
         fault("after_copy")

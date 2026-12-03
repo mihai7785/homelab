@@ -153,7 +153,7 @@ class DueExecutionTest(ScheduledCase):
         self.no_external_effects()
         # The withdraw control closed when the slot was claimed.
         self.withdraw()
-        self.assertEqual([e["code"] for e in self.events("callback_denied")][-1], "card_invalidated")
+        self.assertEqual([e["code"] for e in self.events("callback_denied")][-1], "withdraw_refused_dry_run")
         self.assertEqual(self.ledger.attempts()[0].state, "dry_run")
 
     def test_timer_tick_wakes_at_due_without_telegram_poll(self):
@@ -458,13 +458,11 @@ class DowntimeRecoveryTest(ScheduledCase):
     def test_interrupted_after_claim_is_not_retried(self):
         self.approve()
         aid = self.ledger.attempts()[0].attempt_id
-        self.ledger.claim_scheduled(aid)  # crash right after the slot was claimed
+        self.ledger.claim_scheduled(aid)  # crash right after the slot was claimed, before any Meta call
         self.restart()
         a = self.ledger.attempt(aid)
-        self.assertEqual((a.state, a.error), ("failed", "interrupted_before_meta"))
-        self.poster.poll_git()
-        self.assertEqual(self.ig_cards(), [])  # fresh Telegram fake after restart; v1 rule: allow-reissue required
-        self.assertEqual(self.ledger.card_eligibility(IG_ID, a.content_hash, self.mode), "previous_attempt_failed")
+        self.assertEqual((a.state, a.error), ("missed", "interrupted_before_meta"))
+        self.poster.run_due()
         self.assertEqual(self.events("dry_run_publish_suppressed"), [])
 
     def test_interrupted_while_publishing_is_outcome_unknown(self):
@@ -579,3 +577,118 @@ class TimerThreadTest(ScheduledCase):
         self.assertEqual(len(self.events("dry_run_publish_suppressed")), 1)
         self.assertTrue(fired_during_long_poll)
         self.assertEqual(self.ledger.attempts()[0].state, "dry_run")
+
+
+class ReviewFindingsTest(ScheduledCase):
+    """Regression tests for the independent review findings."""
+
+    def restart(self):
+        self.ledger.close()
+        self.start(self.mode)
+
+    def test_crash_before_confirmation_cancels_on_restart(self):
+        card = self.tg.latest_card(IG_ID)
+        # Simulate: schedule transaction committed, process died before the confirmation was sent.
+        db_card = [c for c in self.ledger.open_cards() if c.draft_id == IG_ID][0]
+        self.assertTrue(self.ledger.consume_card(db_card.nonce_sha256, OWNER, card["message_id"]))
+        aid = self.ledger.schedule_attempt(self.ledger.get_card(db_card.nonce_sha256), self.mode, "w" * 64, OWNER)
+        self.restart()
+        a = self.ledger.attempt(aid)
+        self.assertEqual((a.state, a.error), ("cancelled", "confirmation_unconfirmed"))
+        self.poster.poll_git()
+        self.assertEqual(len(self.ig_cards()), 1)  # fresh card on the new Telegram fake
+        self.at(self.due)
+        self.poster.run_due()
+        self.assertEqual(self.events("dry_run_publish_suppressed"), [])
+
+    def test_unconfirmed_slot_is_not_executed_at_due(self):
+        card = self.tg.latest_card(IG_ID)
+        db_card = [c for c in self.ledger.open_cards() if c.draft_id == IG_ID][0]
+        self.ledger.consume_card(db_card.nonce_sha256, OWNER, card["message_id"])
+        aid = self.ledger.schedule_attempt(self.ledger.get_card(db_card.nonce_sha256), self.mode, "w" * 64, OWNER)
+        self.at(self.due)
+        self.poster.run_due()
+        self.assertEqual(self.ledger.attempt(aid).state, "cancelled")
+        self.assertEqual(self.events("dry_run_publish_suppressed"), [])
+
+    def test_interrupted_scheduled_claim_becomes_missed_with_alert_and_new_card(self):
+        self.approve()
+        aid = self.ledger.attempts()[0].attempt_id
+        self.at(self.due)
+        self.ledger.claim_scheduled(aid)  # claimed at the slot, then the process died
+        self.restart()
+        a = self.ledger.attempt(aid)
+        self.assertEqual((a.state, a.error), ("missed", "interrupted_before_meta"))
+        self.assertTrue(any("ratat" in t or "întrerupt" in t for t in self.tg.texts()))
+        self.poster.poll_git()
+        card = self.tg.latest_card(IG_ID)
+        self.assertIsNotNone(self.tg.button(card, "n"))  # explicit choice, never an automatic retry
+        self.assertEqual(self.events("dry_run_publish_suppressed"), [])
+
+    def test_withdraw_after_claim_reports_refusal(self):
+        self.approve()
+        msg = self.confirmation()
+        self.at(self.due)
+        self.poster.run_due()
+        self.withdraw(msg)
+        self.assertIn("withdraw_refused_dry_run", [e["code"] for e in self.events("callback_denied")])
+        self.assertTrue(any("„Retrage” refuzat" in t for t in self.tg.texts()))
+        self.assertIsNone(self.ledger.block_reason(IG_ID))
+
+    def test_withdraw_processed_while_unreconciled_after_fail_closed_restart(self):
+        self.approve()
+        msg = self.confirmation()
+        self.poster._fail_closed("operator_investigating")
+        self.ledger.close()
+        old_tg = self.tg
+        self.start(self.mode)
+        self.poster.telegram = old_tg
+        self.tg = old_tg
+        self.poster.poll_git()  # fail-closed: never reconciled
+        self.assertFalse(self.poster._reconciled)
+        self.tg.updates.clear()
+        self.tg.press(msg, self.tg.button(msg, "w"), user_id=OWNER)
+        offset_before = self.ledger.telegram_offset()
+        self.poster.process_withdrawals_while_unreconciled()
+        self.assertEqual(self.ledger.attempts()[0].state, "withdrawn")
+        self.assertEqual(self.ledger.telegram_offset(), offset_before)  # other updates stay queued
+        self.poster.process_withdrawals_while_unreconciled()  # not handled twice
+        self.assertEqual(len(self.events("schedule_withdrawn")), 1)
+
+    def test_publish_press_still_queued_while_unreconciled(self):
+        self.approve()
+        self.poster._reconciled = False
+        card = self.tg.latest_card(FB_ID)
+        self.tg.press(card, self.tg.button(card, "p"), user_id=OWNER)
+        self.poster.process_withdrawals_while_unreconciled()
+        self.assertEqual([a.draft_id for a in self.ledger.attempts()], [IG_ID])
+        self.assertEqual(self.events("callback_denied"), [])
+
+    def test_due_slot_runs_before_new_cards_are_uploaded(self):
+        self.approve()
+        self.repo.write_draft("2027-01-15-nou", "facebook", "feed_post", FB_TEXT, "media.png", FB_PNG)
+        self.repo.commit_and_push("agent: another draft right at the slot")
+        self.at(self.due)
+        self.poster.run_due()
+        kinds = [e["event"] for e in self.audit.events]
+        published = kinds.index("dry_run_publish_suppressed")
+        new_card = [i for i, e in enumerate(self.audit.events)
+                    if e["event"] == "card_issued" and e["draft_id"] == "2027-01-15-nou"]
+        self.assertEqual(len(new_card), 1)
+        self.assertLess(published, new_card[0])
+
+    def test_timer_loop_survives_errors(self):
+        calls = []
+
+        def tick():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("ledger busy")
+            stop.set()
+            return 0.0
+        import threading as _t
+        stop = _t.Event()
+        self.poster.timer_tick = tick
+        self.poster._timer_loop(stop, error_wait=0.0)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(self.events("timer_error"))

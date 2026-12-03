@@ -158,7 +158,7 @@ def cmd_rearm_draft(cfg: Config, args) -> int:
 def cmd_migrate_ledger(args) -> int:
     """Schema 2 -> 3 on an OFFLINE COPY. Never touches the source; never installs the result."""
     try:
-        report = migrate_v2_to_v3(Path(args.source), Path(args.output))
+        report = migrate_v2_to_v3(Path(args.source), Path(args.output), source_complete=args.source_complete)
     except LedgerUnavailable as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 3
@@ -210,6 +210,9 @@ def main(argv=None) -> int:
     p = sub.add_parser("migrate-ledger", help="migrate an offline COPY of a schema-2 ledger to schema 3")
     p.add_argument("--source", required=True)
     p.add_argument("--output", required=True, help="new file; must not exist")
+    p.add_argument("--source-complete", action="store_true",
+                   help="assert the copy is complete although it has no -wal file "
+                        "(service stopped cleanly, or copy made with sqlite3 .backup)")
     sub.add_parser("r2-sweep")
     p = sub.add_parser("simulate", help="offline DRY-RUN simulation with fakes")
     p.add_argument("--keep", help="keep the simulation directory here")

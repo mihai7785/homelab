@@ -102,7 +102,9 @@ class ScheduledAttemptTest(V3Case):
         self.assertEqual(wcard.nonce_sha256, "w-n1")
         self.assertEqual(self.ledger.attempt(attempt_id).state, "approval_received")
         outcome, _ = self.ledger.withdraw_scheduled("w-n1", 5, 99)
-        self.assertEqual(outcome, "card_unusable")  # claim invalidated the withdraw card
+        self.assertEqual(outcome, "refused:approval_received")  # claim closed the control; reported, not obeyed
+        self.assertIsNone(self.ledger.block_reason("d1"))
+        self.assertEqual(self.ledger.withdraw_scheduled("w-n1", 5, 98)[0], "card_unusable")  # other message
         with self.assertRaises(LedgerRefusal):
             self.ledger.claim_scheduled(attempt_id)
 
@@ -248,7 +250,7 @@ class MigrationTest(unittest.TestCase):
         before = self.digest(self.src)
         old_attempts = table_rows(self.src, "attempts")
         old_r2 = table_rows(self.src, "r2_objects")
-        report = migrate_v2_to_v3(self.src, self.dst, clock=lambda: NOW)
+        report = migrate_v2_to_v3(self.src, self.dst, clock=lambda: NOW, source_complete=True)
         self.assertEqual(self.digest(self.src), before)  # source copy never modified
         self.assertEqual(report["ledger_id"], LEDGER_ID)
         self.assertEqual(report["invalidated_cards"], 2)
@@ -285,18 +287,18 @@ class MigrationTest(unittest.TestCase):
         self.dst.parent.mkdir()
         self.dst.write_bytes(b"keep me")
         with self.assertRaises(LedgerUnavailable):
-            migrate_v2_to_v3(self.src, self.dst)
+            migrate_v2_to_v3(self.src, self.dst, source_complete=True)
         self.assertEqual(self.dst.read_bytes(), b"keep me")
         v3 = self.tmp / "v3.sqlite3"
         Ledger.initialize(v3)
         with self.assertRaises(LedgerUnavailable):
-            migrate_v2_to_v3(v3, self.tmp / "out1.sqlite3")
+            migrate_v2_to_v3(v3, self.tmp / "out1.sqlite3", source_complete=True)
         bad = self.tmp / "bad.sqlite3"
         bad.write_bytes(b"not sqlite" * 100)
         with self.assertRaises(LedgerUnavailable):
-            migrate_v2_to_v3(bad, self.tmp / "out2.sqlite3")
+            migrate_v2_to_v3(bad, self.tmp / "out2.sqlite3", source_complete=True)
         with self.assertRaises(LedgerUnavailable):
-            migrate_v2_to_v3(self.tmp / "absent.sqlite3", self.tmp / "out3.sqlite3")
+            migrate_v2_to_v3(self.tmp / "absent.sqlite3", self.tmp / "out3.sqlite3", source_complete=True)
         for name in ("out1", "out2", "out3"):
             self.assertFalse((self.tmp / f"{name}.sqlite3").exists())
 
@@ -306,7 +308,7 @@ class MigrationTest(unittest.TestCase):
         conn.commit()
         conn.close()
         with self.assertRaises(LedgerUnavailable):
-            migrate_v2_to_v3(self.src, self.dst)
+            migrate_v2_to_v3(self.src, self.dst, source_complete=True)
         self.assertFalse(self.dst.exists())
 
     def test_failure_at_any_stage_leaves_no_output_and_source_intact(self):
@@ -316,16 +318,16 @@ class MigrationTest(unittest.TestCase):
                 if stage == failing:
                     raise RuntimeError("disk full")
             with self.assertRaises(LedgerUnavailable, msg=failing):
-                migrate_v2_to_v3(self.src, self.dst, _fault=explode)
+                migrate_v2_to_v3(self.src, self.dst, _fault=explode, source_complete=True)
             self.assertFalse(self.dst.exists(), failing)
             leftovers = sorted(p.name for p in self.dst.parent.iterdir()) if self.dst.parent.exists() else []
             self.assertEqual(leftovers, [], failing)
             self.assertEqual(self.digest(self.src), before)
-        migrate_v2_to_v3(self.src, self.dst)  # a clean retry still works
+        migrate_v2_to_v3(self.src, self.dst, source_complete=True)  # a clean retry still works
         self.assertEqual(Ledger(self.dst).ledger_id, LEDGER_ID)
 
     def test_migrated_ledger_supports_scheduling(self):
-        migrate_v2_to_v3(self.src, self.dst, clock=lambda: NOW)
+        migrate_v2_to_v3(self.src, self.dst, clock=lambda: NOW, source_complete=True)
         ledger = Ledger(self.dst, clock=lambda: NOW)
         ledger.insert_card("s1", pkg("d-new", "q" * 64, "2027-01-15T12:00:00+02:00", NOW + 60), chat_id=5,
                            ttl=600, publishable=True, mode="live", kind="schedule")
@@ -337,3 +339,52 @@ class MigrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MigrationWalTest(unittest.TestCase):
+    """A WAL-mode source copied without its -wal sidecar would silently lose commits."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="poster-migrate-wal-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.live = self.tmp / "pvc" / "poster.sqlite3"
+        self.live.parent.mkdir()
+        make_v2_ledger(self.live)
+        # A writer that has not checkpointed yet: the newest commit lives only in -wal.
+        self.writer = sqlite3.connect(str(self.live), isolation_level=None)
+        self.writer.execute("PRAGMA wal_autocheckpoint=0")
+        self.writer.execute("INSERT INTO blocks VALUES ('d-late', 'outcome_unknown_requires_reconciliation', 3.0)")
+        self.addCleanup(self.writer.close)
+
+    def copy(self, with_wal: bool) -> Path:
+        dst_dir = self.tmp / ("copy-wal" if with_wal else "copy-main")
+        dst_dir.mkdir()
+        shutil.copy2(self.live, dst_dir / "poster.sqlite3")
+        if with_wal:
+            shutil.copy2(str(self.live) + "-wal", dst_dir / "poster.sqlite3-wal")
+        return dst_dir / "poster.sqlite3"
+
+    def test_main_file_only_copy_is_refused_by_default(self):
+        src = self.copy(with_wal=False)
+        with self.assertRaises(LedgerUnavailable) as ctx:
+            migrate_v2_to_v3(src, self.tmp / "out.sqlite3")
+        self.assertEqual(str(ctx.exception), "migration_source_wal_mode_without_wal_file")
+        self.assertFalse((self.tmp / "out.sqlite3").exists())
+
+    def test_copy_with_wal_keeps_uncheckpointed_commits_and_source_untouched(self):
+        src = self.copy(with_wal=True)
+        before = sorted(p.name for p in src.parent.iterdir())
+        digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in src.parent.iterdir()}
+        migrate_v2_to_v3(src, self.tmp / "out.sqlite3")
+        self.assertEqual(Ledger(self.tmp / "out.sqlite3").block_reason("d-late"),
+                         "outcome_unknown_requires_reconciliation")
+        self.assertEqual(sorted(p.name for p in src.parent.iterdir()), before)  # no -shm or other side files
+        self.assertEqual({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in src.parent.iterdir()},
+                         digests)
+
+    def test_operator_may_assert_a_complete_checkpointed_copy(self):
+        self.writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        src = self.copy(with_wal=False)
+        migrate_v2_to_v3(src, self.tmp / "out.sqlite3", source_complete=True)
+        self.assertEqual(Ledger(self.tmp / "out.sqlite3").block_reason("d-late"),
+                         "outcome_unknown_requires_reconciliation")
