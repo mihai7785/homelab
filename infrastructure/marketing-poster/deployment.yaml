@@ -44,7 +44,7 @@ spec:
           # Local-only amd64 v2 image: build and import before this PR may merge.
           # Requires the separately approved offline schema-2 -> schema-3 ledger migration.
           # ENTRYPOINT/CMD come from the image (tini + python -m marketing_poster run).
-          image: localhost/marketing-poster:v2-255bff9c4c692d94
+          image: localhost/marketing-poster:v2-1cdb9c99a6bcc8c8
           imagePullPolicy: Never
           securityContext:
             allowPrivilegeEscalation: false
