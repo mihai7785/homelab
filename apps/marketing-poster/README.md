@@ -21,9 +21,12 @@ Anything else is rejected and reported on Telegram without a Publish button.
 ## v2 scheduling (`scheduled_at`)
 
 Optional `meta.json` field: ISO 8601 local time with an explicit numeric offset, e.g.
-`2026-12-05T10:00:00+02:00`, always interpreted in `Europe/Bucharest` (`schedule.py`). Absent = v1
-immediate publish. `null`, naive times, `Z`, offsets that do not match Europe/Bucharest at that instant and
-the nonexistent spring-forward hour are rejected without a card; the autumn fold is told apart by the offset.
+`2026-12-05T10:00:00+02:00`, always interpreted in `Europe/Bucharest` (`schedule.py`). Absent or JSON
+`null` = v1 immediate publish after an explicit „Publică”; both hash identically (same absence marker in the
+v2 canonical hash), while changing to or from a non-null schedule changes the hash. A non-null value must be
+a valid string: malformed strings, non-string types, naive times, `Z`, offsets that do not match
+Europe/Bucharest at that instant and the nonexistent spring-forward hour are rejected without a card; the
+autumn fold is told apart by the offset.
 The zone rule is embedded (deterministic) and cross-checked against IANA tzdata when the host has it.
 
 - Card: `Programat: sâmbătă 5 dec 2026, 10:00 (Europe/Bucharest, UTC+02:00)` (weekday computed).
