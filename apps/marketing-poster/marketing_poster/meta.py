@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -30,11 +31,145 @@ class DryRunViolation(Exception):
     """A mutating Meta call was attempted without the live gate."""
 
 
+MAX_GRAPH_MESSAGE = 200
+_MAX_RAW_MESSAGE = 1000
+_REDACTED_MESSAGE = "[redacted]"
+# Applied in order to Meta's error.message before it is formatted anywhere.
+_MESSAGE_REDACTIONS = [
+    (re.compile(r"(?i)\b(?:https?://|www\.)\S+"), "[url]"),
+    (re.compile(r"(?i)\bauthorization\b[\"']?\s*[:=]\s*[\"']?(?:(?:bearer|oauth|basic)\s+)?[^\s\"',;&]+"),
+     "[REDACTED]"),
+    (re.compile(r"(?i)\bbearer\b\s*[:=]?\s*[^\s\"',;&]+"), "[REDACTED]"),
+    (re.compile(r"(?i)\boauth\s+(?=\S*\d|\S{12,})[^\s\"',;&]+"), "OAuth [REDACTED]"),
+    (re.compile(r"(?i)[\"']?\b(?:access_token|refresh_token|fb_exchange_token|client_secret|app_secret|appsecret"
+                r"|appsecret_proof|secret|password|passwd|api_key)\b[\"']?\s*[=:]\s*[\"']?[^\s\"'&,;}]*[\"']?"),
+     "[REDACTED]"),
+    (re.compile(r"(?i)\b(?:token|code|key|signature|sig)\s*=\s*[^\s\"'&,;}]*"), "[REDACTED]"),
+    # A credential-ish word followed by a value containing a digit, with or without ":".
+    (re.compile(r"(?i)\b(token|code|key|secret|signature|sig|password|passwd)\b\s*:?\s*(?=[^\s\"',;]*\d)"
+                r"[^\s\"',;&]+"), r"\1 [REDACTED]"),
+    (re.compile(r"\bEA[A-Za-z0-9]{10,}"), "[REDACTED]"),
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[email]"),
+    (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "[ip]"),
+    (re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b|[0-9a-f]{0,4}::[0-9a-f:]*"), "[ip]"),
+    (re.compile(r"\+?\d[\d\s()./-]{5,}\d"), "[number]"),
+    (re.compile(r"(?i)\b[0-9a-f]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}"), "[REDACTED]"),
+    (re.compile(r"[A-Za-z0-9_+/=-]{32,}"), "[REDACTED]"),
+]
+_MESSAGE_PUNCTUATION = set(" .,:;()#'\"!?/-_[]")
+# Word policy: only generic Graph/permission vocabulary is kept verbatim. Every other
+# word (people, businesses, places, localized or free-form text) becomes [redacted].
+# A message that does not open with known wording, or has more unknown than known
+# words, is not a recognized Graph message and is replaced entirely.
+_SAFE_WORDS = frozenset("""
+a about access account action actions after again allowed already an and any api app application are as
+at attempted authorized be because been before belongs both business but by call calls can cannot can't
+change changed could data deemed deleted denied developer does doesn't don't download due duplicate
+error exceeded exist exists expired facebook failed fatal fetched field fields file for format from
+graph has have id if image in instagram invalid is isn't it later limit loaded made malformed media
+me message method missing more must no not oauth object occurred of on only operation or otherwise page
+pages param
+parameter parse permission permissions photo please post posting posts publish published publishing
+rate reached read ready reason reasons reduce request requested requests required requires retry
+security server service session size support supported temporarily the then this time to token too
+try type unavailable unexpected unknown unsupported upload uri url user validating video wait was were
+when with you you're your
+jan feb mar apr jun jul aug sep oct nov dec january february march september october november december mon tue wed thu fri sat sun monday tuesday wednesday thursday friday saturday
+sunday pst pdt utc gmt
+""".split())
+_SAFE_SCOPES = frozenset("""
+pages_manage_posts pages_read_engagement pages_show_list pages_manage_metadata pages_read_user_content
+pages_manage_engagement instagram_basic instagram_content_publish instagram_manage_comments
+instagram_manage_insights business_management publish_video public_profile read_insights
+""".split())
+_PLACEHOLDERS = frozenset({"[url]", "[REDACTED]", "[email]", "[ip]", "[number]", _REDACTED_MESSAGE})
+# Graph codes like (#613), short numbers and clock times; longer numbers are not kept.
+_SAFE_NUMBER_RE = re.compile(r"^(?:#\d{1,6}|\d{1,4}|\d{1,2}:\d{2}(?::\d{2})?)$")
+_WORD_EDGES = ".,:;!?'\"()"
+
+
+def _word_kind(word: str) -> str:
+    """'known' (generic vocabulary), 'neutral' (number/placeholder/punctuation) or 'unknown'."""
+    core = word.strip(_WORD_EDGES)
+    if core in _PLACEHOLDERS:
+        return "neutral"
+    core = core.strip("[]").strip(_WORD_EDGES)
+    kinds = set()
+    for part in re.split(r"[-/]", core):
+        if not part or _SAFE_NUMBER_RE.match(part):
+            kinds.add("neutral")
+        elif part.lower() in _SAFE_WORDS or part.lower() in _SAFE_SCOPES:
+            kinds.add("known")
+        else:
+            return "unknown"
+    return "known" if "known" in kinds else "neutral"
+
+
+def _apply_word_policy(text: str) -> str:
+    out: List[str] = []
+    known = unknown = 0
+    for word in text.split(" "):
+        kind = _word_kind(word)
+        if kind == "unknown" and not known:
+            return _REDACTED_MESSAGE
+        if kind == "unknown":
+            unknown += 1
+            if not out or out[-1] != _REDACTED_MESSAGE:
+                out.append(_REDACTED_MESSAGE)
+            continue
+        known += kind == "known"
+        out.append(word)
+    if not known or unknown > known:
+        return _REDACTED_MESSAGE
+    return " ".join(out)
+
+
+def sanitize_graph_message(raw) -> Optional[str]:
+    """Meta's error.message made safe to log, store and show; never the raw text.
+
+    Tokens, credentials, URLs, emails and long numbers are redacted. Anything
+    left outside a plain-text alphabet is uncertain, so the whole message is
+    replaced by a fixed placeholder rather than partially kept. Finally only
+    allowlisted generic wording survives (see _apply_word_policy).
+    """
+    if not isinstance(raw, str):
+        return None
+    if len(raw) > _MAX_RAW_MESSAGE:
+        return _REDACTED_MESSAGE
+    # NFKC folds fullwidth/compatibility forms to ASCII; invisible characters are
+    # dropped (not spaced) so they cannot split a token into unredacted pieces.
+    text = unicodedata.normalize("NFKC", raw)
+    text = "".join(" " if ch.isspace() else ch for ch in text if ch.isspace()
+                   or not unicodedata.category(ch).startswith("C"))
+    text = " ".join(text.split())
+    for pattern, replacement in _MESSAGE_REDACTIONS:
+        text = pattern.sub(replacement, text)
+    if not text:
+        return None
+    if any(not (ch.isalnum() or ch in _MESSAGE_PUNCTUATION) for ch in text):
+        return _REDACTED_MESSAGE
+    return _apply_word_policy(text)[:MAX_GRAPH_MESSAGE].rstrip() or None
+
+
 class MetaCallError(Exception):
-    def __init__(self, stage: str, ambiguous: bool, code: str):
+    def __init__(self, stage: str, ambiguous: bool, code: str, message: Optional[str] = None):
         super().__init__(f"{stage}: {code} ambiguous={ambiguous}")
         self.stage = stage
         self.ambiguous = ambiguous
+        self.code = code
+        self.message = message  # already sanitized; kept out of str()/repr()
+
+    @property
+    def diag(self) -> str:
+        return f"{self.code} msg={self.message}" if self.message else self.code
+
+
+class PageTokenUnavailable(Exception):
+    """The configured Page's own token could not be derived and verified: no Facebook mutation."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
         self.code = code
 
 
@@ -69,6 +204,10 @@ class GraphClient:
         self.version = version
         self._mutations_enabled = mutations_enabled
 
+    def with_token(self, token: Secret) -> "GraphClient":
+        """Same transport, version and gate, another bearer (kept in memory only)."""
+        return GraphClient(self._t, token, self.version, mutations_enabled=self._mutations_enabled)
+
     def _auth(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self._token.reveal()}"}
 
@@ -81,12 +220,17 @@ class GraphClient:
         if 200 <= resp.status < 300 and isinstance(data, dict) and "error" not in data:
             return data
         err = data.get("error") if isinstance(data, dict) else None
-        code = err.get("code") if isinstance(err, dict) else None
-        sub = err.get("error_subcode") if isinstance(err, dict) else None
-        transient = bool(err.get("is_transient")) if isinstance(err, dict) else False
-        definitive = (400 <= resp.status < 500 and isinstance(code, int)
+        if not isinstance(err, dict):
+            err = {}
+
+        def integer(value):
+            return value if isinstance(value, int) and not isinstance(value, bool) else None
+        code, sub = integer(err.get("code")), integer(err.get("error_subcode"))
+        transient = bool(err.get("is_transient"))
+        definitive = (400 <= resp.status < 500 and code is not None
                       and code not in AMBIGUOUS_GRAPH_CODES and not transient)
-        raise MetaCallError(stage, not definitive, f"http{resp.status}/graph{code}/{sub}")
+        raise MetaCallError(stage, not definitive, f"http{resp.status}/graph{code}/{sub}",
+                            message=sanitize_graph_message(err.get("message")))
 
     def get(self, object_id: str, fields: str, stage: str = "read") -> dict:
         url = f"{GRAPH_HOST}/{self.version}/{object_id}?" + urllib.parse.urlencode({"fields": fields})
@@ -128,6 +272,8 @@ class GraphClient:
 
 Guard = Callable[[str], None]
 _SAFE_ISSUE_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+_PAGE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{1,2048}$")
+PAGE_PUBLISH_TASK = "CREATE_CONTENT"
 # Values of caption_add_on_attachment_status treated as clean; anything else is
 # ambiguous. Field semantics must be re-verified against Meta docs at the Meta gate.
 _CAPTION_STATUS_OK = {"SUCCESS", "ATTACHED"}
@@ -170,6 +316,42 @@ class MetaPublisher:
         if page.get("id") != self.page_id or not isinstance(ig, dict) or ig.get("id") != self.ig_user_id:
             raise IdentityMismatch("page_or_instagram_id_mismatch")
 
+    def _page_graph(self) -> GraphClient:
+        """Read-only: the configured Page's own token, derived from the system user's.
+
+        Exactly one /me/accounts entry with the configured ID, a well-formed token
+        and CREATE_CONTENT, on an unpaginated answer (a further page could hide a
+        duplicate); then /me with that token must be the Page itself. The token
+        lives only in the returned client, never in a URL, error or result.
+        """
+        try:
+            resp = self.graph.get("me/accounts", "id,access_token,tasks", stage="fb_page_accounts")
+        except MetaCallError as exc:
+            raise PageTokenUnavailable(f"accounts_unavailable:{exc.diag}") from None
+        data, paging = resp.get("data"), resp.get("paging")
+        if not isinstance(data, list) or (paging is not None and not isinstance(paging, dict)):
+            raise PageTokenUnavailable("accounts_malformed")
+        if paging and paging.get("next"):
+            raise PageTokenUnavailable("accounts_paginated")
+        matches = [e for e in data if isinstance(e, dict) and e.get("id") == self.page_id]
+        if not matches:
+            raise PageTokenUnavailable("page_not_found")
+        if len(matches) > 1:
+            raise PageTokenUnavailable("page_duplicate")
+        token, tasks = matches[0].get("access_token"), matches[0].get("tasks")
+        if not isinstance(token, str) or not _PAGE_TOKEN_RE.match(token):
+            raise PageTokenUnavailable("page_token_invalid")
+        if not isinstance(tasks, list) or PAGE_PUBLISH_TASK not in tasks:
+            raise PageTokenUnavailable("page_task_missing")
+        page_graph = self.graph.with_token(Secret(token))
+        try:
+            me = page_graph.get("me", "id", stage="fb_page_identity")
+        except MetaCallError as exc:
+            raise PageTokenUnavailable(f"page_identity_unavailable:{exc.diag}") from None
+        if me.get("id") != self.page_id:
+            raise PageTokenUnavailable("page_identity_mismatch")
+        return page_graph
+
     def _status(self, container_id: str) -> Optional[str]:
         try:
             return self.graph.get(container_id, "status_code", stage="container_status").get("status_code")
@@ -207,12 +389,17 @@ class MetaPublisher:
     @staticmethod
     def _from_error(exc: MetaCallError, **kw) -> PublishResult:
         return PublishResult("outcome_unknown" if exc.ambiguous else "failed",
-                             error=f"{exc.stage}:{exc.code}", **kw)
+                             error=f"{exc.stage}:{exc.diag}", **kw)
 
     def _facebook_image(self, snap, guard: Guard) -> PublishResult:
+        # Read-only and before the guard: a failure here leaves no Meta mutation.
+        try:
+            page_graph = self._page_graph()
+        except PageTokenUnavailable as exc:
+            return PublishResult("failed", error=f"fb_page_token:{exc.code}")
         guard("meta_first_mutation")
         try:
-            resp = self.graph.post(f"{self.page_id}/photos", {"caption": snap.caption, "published": "true"},
+            resp = page_graph.post(f"{self.page_id}/photos", {"caption": snap.caption, "published": "true"},
                                    stage="fb_photo", files={"source": (snap.media_file, snap.media, snap.media_mime)})
         except MetaCallError as exc:
             return self._from_error(exc)
@@ -224,7 +411,7 @@ class MetaPublisher:
             return PublishResult("outcome_unknown", meta_id=str(post_id)[:64], error="fb_photo:unexpected_page")
         object_id = post_id or photo_id
         try:
-            check = self.graph.get(object_id, "permalink_url,is_published", stage="fb_readback")
+            check = page_graph.get(object_id, "permalink_url,is_published", stage="fb_readback")
         except MetaCallError:
             return PublishResult("published", meta_id=object_id, error=None,
                                  alerts=["Facebook read-back indisponibil; ID primit."])
@@ -249,7 +436,7 @@ class MetaPublisher:
                 if not exc.ambiguous:
                     # Error response yet published: contradictory, needs a human.
                     return PublishResult("outcome_unknown", container_id=container_id,
-                                         error=f"contradictory:{exc.stage}:{exc.code}", alerts=alerts)
+                                         error=f"contradictory:{exc.stage}:{exc.diag}", alerts=alerts)
                 return PublishResult("published", container_id=container_id,
                                      error="resolved_by_container_status", alerts=alerts)
             if not exc.ambiguous and status is not None:
@@ -257,7 +444,7 @@ class MetaPublisher:
                 return self._from_error(exc, container_id=container_id, alerts=alerts)
             on_ambiguous()
             return PublishResult("outcome_unknown", container_id=container_id,
-                                 error=f"{exc.stage}:{exc.code}")
+                                 error=f"{exc.stage}:{exc.diag}")
         media_id = resp.get("id")
         if not isinstance(media_id, str) or not _ID_RE.match(media_id):
             on_ambiguous()
