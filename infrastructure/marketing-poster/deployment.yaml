@@ -6,7 +6,9 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "1"
 spec:
-  replicas: 1
+  # V2 maintenance gate: stop v1 cleanly before replacing the SQLite ledger.
+  # Keep this at 0 until the separately reviewed v2 image PR restores 1.
+  replicas: 0
   revisionHistoryLimit: 2
   strategy:
     type: Recreate
