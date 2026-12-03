@@ -94,7 +94,7 @@ class PosterTestCase(unittest.TestCase):
                           Secret("SKFIXTURE"), clock=self.clock)
             host = TempMediaHost(r2, PublicFetcher(self.cloud, f"https://{PUB_HOST}"), self.ledger, self.audit,
                                  clock=self.clock)
-            graph = GraphClient(self.cloud, Secret("EAAFIXTURETOKENFIXTURETOKEN"), "v24.0", mutations_enabled=True)
+            graph = GraphClient(self.cloud, Secret(self.cloud.system_token), "v24.0", mutations_enabled=True)
             publisher = MetaPublisher(graph, PAGE, IG, host, self.audit, image_polls=3, reel_polls=3,
                                       sleep=lambda s: None)
         self.host = host

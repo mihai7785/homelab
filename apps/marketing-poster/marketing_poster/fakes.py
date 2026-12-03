@@ -11,6 +11,7 @@ import itertools
 import json
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,8 @@ from .http import HttpResponse, TransportError, decode_multipart
 
 GRAPH = "graph.facebook.com"
 RUPLOAD = "rupload.facebook.com"
+SYSTEM_USER_ID = "900000000000001"
+PAGE_TASKS = ["ADVERTISE", "ANALYZE", "CREATE_CONTENT", "MESSAGING", "MODERATE", "MANAGE"]
 
 
 class FakeTelegram:
@@ -106,6 +109,8 @@ class Call:
     host: str
     path: str
     mutating_meta: bool
+    auth: str = ""  # system | page | other | none: which Meta token was presented, never the value
+    query: str = ""
 
 
 class FakeCloud:
@@ -131,6 +136,11 @@ class FakeCloud:
         self.modified: Dict[str, float] = {}
         self.clock = time.time
         self.publish_extra: Dict[str, Any] = {}  # extra fields in the media_publish response
+        # Synthetic, per-instance opaque tokens: the system user's and the Page's own.
+        self.system_token = "sys-" + uuid.uuid4().hex
+        self.page_token = "pg-" + uuid.uuid4().hex
+        self.accounts_override: Optional[Any] = None  # replaces the /me/accounts response body
+        self.page_me_id: Optional[str] = None  # overrides the id /me returns for the Page token
 
     def mutating_meta_calls(self) -> List[Call]:
         return [c for c in self.calls if c.mutating_meta]
@@ -145,11 +155,12 @@ class FakeCloud:
     def request(self, method, url, headers=None, body=None, timeout=30.0) -> HttpResponse:
         parts = urllib.parse.urlsplit(url)
         host, path = parts.hostname, parts.path
-        call = Call(method, host, path, host in (GRAPH, RUPLOAD) and method != "GET")
+        headers = {k.lower(): v for k, v in (headers or {}).items()}
+        call = Call(method, host, path, host in (GRAPH, RUPLOAD) and method != "GET",
+                    self._auth_kind(headers.get("authorization", "")), parts.query)
         self.calls.append(call)
         if self.on_request:
             self.on_request(call)
-        headers = {k.lower(): v for k, v in (headers or {}).items()}
         if host == GRAPH:
             return self._graph(method, path, parts.query, headers, body or b"")
         if host == RUPLOAD:
@@ -161,8 +172,19 @@ class FakeCloud:
         raise TransportError(host or "?", False, "unknown_host")
 
     # -- Meta ---------------------------------------------------------------
+    def _auth_kind(self, value: str) -> str:
+        scheme, _, token = value.partition(" ")
+        if scheme not in ("Bearer", "OAuth"):
+            return "none"
+        return {self.system_token: "system", self.page_token: "page"}.get(token, "other")
+
+    def meta_calls(self) -> List[Call]:
+        return [c for c in self.calls if c.host in (GRAPH, RUPLOAD)]
+
     def _behave(self, stage: str, effect):
         mode = self.fail.pop(stage, None)
+        if isinstance(mode, tuple):  # (status, error object): an arbitrary Graph error response
+            return self._json(mode[0], {"error": mode[1]})
         if mode == "timeout_before_effect":
             raise TransportError(GRAPH, True, "timeout")
         if mode == "http500":
@@ -179,7 +201,21 @@ class FakeCloud:
     def _graph(self, method, path, query, headers, body) -> HttpResponse:
         if not headers.get("authorization", "").startswith("Bearer "):
             return self._json(400, {"error": {"code": 190}})
+        auth = self._auth_kind(headers["authorization"])
+        if auth not in ("system", "page"):
+            return self._json(400, {"error": {"code": 190}})
         segs = path.strip("/").split("/")[1:]  # drop version
+        if method == "GET" and segs == ["me", "accounts"]:
+            if auth != "system":
+                return self._json(400, {"error": {"code": 100}})
+            return self._behave("fb_page_accounts", lambda: self._json(200, self.accounts_override if
+                                self.accounts_override is not None else {
+                                    "data": [{"id": self.page_id, "access_token": self.page_token,
+                                              "tasks": list(PAGE_TASKS)}],
+                                    "paging": {"cursors": {"before": "QVFI", "after": "QVFI"}}}))
+        if method == "GET" and segs == ["me"]:
+            me = (self.page_me_id or self.page_id) if auth == "page" else SYSTEM_USER_ID
+            return self._behave("fb_page_identity", lambda: self._json(200, {"id": me}))
         if method == "GET":
             obj = segs[0]
             if obj == self.page_id:
@@ -200,12 +236,19 @@ class FakeCloud:
         else:
             form = {k: v[0].encode() for k, v in urllib.parse.parse_qs(body.decode(), keep_blank_values=True).items()}
         if segs == [self.page_id, "photos"]:
+            if auth != "page" and "fb_photo" not in self.fail:
+                # What production saw with the system-user token.
+                return self._json(403, {"error": {"code": 200, "type": "OAuthException", "message":
+                                                  "(#200) Requires pages_manage_posts permission"}})
+
             def effect():
                 pid = self._id()
                 self.published.append({"id": f"{self.page_id}_{pid}", "kind": "fb", "media": form["source"],
                                        "caption": form["caption"].decode(), "published": form["published"].decode()})
                 return self._json(200, {"id": pid, "post_id": f"{self.page_id}_{pid}"})
             return self._behave("fb_photo", effect)
+        if auth != "system":  # Instagram never accepts the Page token here
+            return self._json(400, {"error": {"code": 190}})
         if segs == [self.ig_user_id, "media"]:
             if form.get("media_type") == b"REELS":
                 def effect():
@@ -239,7 +282,8 @@ class FakeCloud:
 
     def _rupload(self, path, headers, body) -> HttpResponse:
         cid = path.rstrip("/").split("/")[-1]
-        if not headers.get("authorization", "").startswith("OAuth ") or headers.get("offset") != "0" \
+        if self._auth_kind(headers.get("authorization", "")) != "system" or not \
+                headers.get("authorization", "").startswith("OAuth ") or headers.get("offset") != "0" \
                 or headers.get("file_size") != str(len(body)) or cid not in self.containers:
             return self._json(400, {"error": {"code": 100}})
 
