@@ -21,7 +21,10 @@ from .r2 import R2Error, TempMediaHost
 
 GRAPH_HOST = "https://graph.facebook.com"
 RUPLOAD_PREFIX = "https://rupload.facebook.com/ig-api-upload/"
-FB_VIDEO_UPLOAD_PREFIX = "https://rupload.facebook.com/video-upload/"
+FB_VIDEO_UPLOAD_HOST = "rupload.facebook.com"
+FB_VIDEO_UPLOAD_PREFIX = f"https://{FB_VIDEO_UPLOAD_HOST}/video-upload/"
+_GRAPH_VERSION_RE = re.compile(r"v[0-9]{1,3}\.[0-9]{1,3}")  # fullmatch only
+_FB_VIDEO_UPLOAD_TAIL_RE = re.compile(r"(?:v[0-9]{1,3}\.[0-9]{1,3}/)?[0-9]{1,30}")  # fullmatch only
 # Graph error codes that do not prove the request had no effect.
 AMBIGUOUS_GRAPH_CODES = {-2, -1, 1, 2, 4, 17, 32, 341, 368, 613}
 _ID_RE = re.compile(r"^[0-9]{1,30}$")
@@ -262,6 +265,9 @@ class GraphClient:
             raise DryRunViolation(stage)
         if prefix not in (RUPLOAD_PREFIX, FB_VIDEO_UPLOAD_PREFIX) or not url.startswith(prefix):
             raise MetaCallError(stage, False, "unexpected_upload_host")
+        if prefix == FB_VIDEO_UPLOAD_PREFIX and not _FB_VIDEO_UPLOAD_TAIL_RE.fullmatch(url[len(prefix):]):
+            # Defence in depth behind FacebookReel's exact match: no query, fragment or extra segment.
+            raise MetaCallError(stage, False, "unexpected_upload_path")
         headers = {"Authorization": f"OAuth {self._token.reveal()}", "offset": "0",
                    "file_size": str(len(data)), "Content-Type": "application/octet-stream"}
         try:
@@ -279,6 +285,20 @@ PAGE_PUBLISH_TASK = "CREATE_CONTENT"
 # Values of caption_add_on_attachment_status treated as clean; anything else is
 # ambiguous. Field semantics must be re-verified against Meta docs at the Meta gate.
 _CAPTION_STATUS_OK = {"SUCCESS", "ATTACHED"}
+
+
+def fb_reel_upload_url_form(url, version: str, video_id: str) -> Optional[str]:
+    """"unversioned"/"versioned" when `url` is byte-for-byte one of the two forms in Meta's Reels guide, else None.
+
+    Exact string equality only, never parsing or normalisation: another scheme, host, casing, userinfo, port,
+    query/fragment (even empty), encoding, trailing slash, version or video ID is rejected, never repaired."""
+    if not isinstance(url, str) or not _GRAPH_VERSION_RE.fullmatch(version) or not _ID_RE.fullmatch(video_id):
+        return None
+    if url == f"{FB_VIDEO_UPLOAD_PREFIX}{video_id}":
+        return "unversioned"
+    if url == f"{FB_VIDEO_UPLOAD_PREFIX}{version}/{video_id}":
+        return "versioned"
+    return None
 
 
 def _config_issue(resp: dict) -> Optional[str]:
@@ -638,13 +658,20 @@ class FacebookReel:
         stop = self._note("started")
         if stop:
             return stop
-        expected = f"{FB_VIDEO_UPLOAD_PREFIX}{self.graph.version}/{video_id}"
-        upload_url = resp.get("upload_url", expected)
-        if upload_url != expected:
-            # Exact match only: no other host, path, port, query or fragment ever gets the token.
-            return self._unknown("fb_reel_start:unexpected_upload_url")
+        upload_url = resp.get("upload_url")
+        path_form = fb_reel_upload_url_form(upload_url, self.graph.version, video_id)
+        if path_form is None:
+            # Only fixed labels are audited: never the returned URL, its query or the video ID inside it.
+            missing = "upload_url" not in resp
+            self.p.audit.event("fb_reel_upload_url", host="missing" if missing else "unexpected",
+                               path_form="missing" if missing else "rejected")
+            return self._unknown("fb_reel_start:missing_upload_url" if missing
+                                 else "fb_reel_start:unexpected_upload_url")
+        self.p.audit.event("fb_reel_upload_url", host=FB_VIDEO_UPLOAD_HOST, path_form=path_form)
         try:
-            up = self.graph.rupload(expected, self.snap.media, stage="fb_reel_upload", prefix=FB_VIDEO_UPLOAD_PREFIX)
+            # The returned URL verbatim: it is byte-equal to one of the two documented forms.
+            up = self.graph.rupload(upload_url, self.snap.media, stage="fb_reel_upload",
+                                    prefix=FB_VIDEO_UPLOAD_PREFIX)
         except MetaCallError as exc:
             # Without `finish` nothing is published, but an uncertain upload is never resumed blindly.
             return self._result("outcome_unknown" if exc.ambiguous else "failed", f"{exc.stage}:{exc.diag}")

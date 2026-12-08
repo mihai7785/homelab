@@ -39,8 +39,11 @@ Contract: `docs/operations/marketing-poster-facebook-reels.md` (spec PR #30). Th
   `fb_page_token:<code>` (scheduled: `cancelled`) with no Meta mutation. Instagram keeps the system-user token.
 - Publication (`meta.FacebookReel`): recheck → `POST /{page}/video_reels upload_phase=start` → the returned
   `video_id` is persisted (`ledger.record_progress`: existing `container_id` column, phase in `error` as
-  `progress:<phase>`; no schema change) → the returned `upload_url` must equal exactly
-  `https://rupload.facebook.com/video-upload/<version>/<video_id>` → binary POST of the snapshot bytes with
+  `progress:<phase>`; no schema change) → the returned `upload_url` must be byte-for-byte one of Meta's two
+  documented forms, `https://rupload.facebook.com/video-upload/<video_id>` or
+  `https://rupload.facebook.com/video-upload/<configured version>/<video_id>` (anything else, or a missing URL,
+  ⇒ `outcome_unknown`, no upload; audit keeps only the fixed host and a path-form label) → binary POST of the
+  snapshot bytes to that returned URL, unchanged, with
   `Authorization: OAuth`, `offset: 0`, `file_size` → `GET /<video_id>?fields=status` until upload and
   processing are `complete` → recheck again → phase `finish_sent` persisted → `upload_phase=finish`,
   `video_state=PUBLISHED`, `description=<exact caption>` **once** → read-back of `status,published,description,

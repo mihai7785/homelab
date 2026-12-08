@@ -219,6 +219,14 @@ class FbReelCase(PosterTestCase):
         self.assert_no_token_leak()
         return a
 
+    def assert_url_audit_safe(self, video_id):
+        for e in self.events("fb_reel_upload_url"):
+            self.assertEqual(set(e) - {"ts", "event_id", "event"}, {"host", "path_form"})
+            raw = json.dumps(e)
+            self.assertNotIn("https:", raw)
+            self.assertNotIn("/video-upload", raw)
+            self.assertNotIn(video_id, raw)
+
     def assert_calls(self, starts, uploads, finishes):
         self.assertEqual((len(self.meta_posts("start")), len(self.meta_posts("upload")),
                           len(self.meta_posts("finish"))), (starts, uploads, finishes))
@@ -302,10 +310,27 @@ class HappyPathTest(FbReelCase):
         self.poster.poll_git()
         self.assertEqual(len(self.tg.decision_cards(FBR_ID)), 1)
 
-    def test_upload_url_absent_uses_documented_url(self):
-        self.cloud.reel_start_response = lambda vid: {"video_id": vid}
+    def assert_upload_url_form(self, form, path):
+        self.cloud.reel_start_response = lambda vid: {"video_id": vid,
+                                                      "upload_url": f"https://rupload.facebook.com{path(vid)}"}
         self.press(FBR_ID)
-        self.assertEqual(self.attempt().state, "published")
+        a = self.attempt()
+        self.assertEqual((a.state, a.error), ("published", None))
+        upload = self.meta_posts("upload")[0]
+        self.assertEqual(upload.url, f"https://rupload.facebook.com{path(a.meta_id)}")  # returned URL, verbatim
+        self.assertEqual((upload.body, upload.auth), (FBR_MP4, "page"))
+        self.assert_calls(1, 1, 1)
+        self.assertEqual([{k: e[k] for k in ("host", "path_form")} for e in self.events("fb_reel_upload_url")],
+                         [{"host": "rupload.facebook.com", "path_form": form}])
+        self.assert_url_audit_safe(a.meta_id)
+        self.assert_no_token_leak()
+
+    def test_versioned_upload_url_used_verbatim(self):
+        self.assert_upload_url_form("versioned", lambda vid: f"/video-upload/v24.0/{vid}")
+
+    def test_unversioned_upload_url_used_verbatim(self):
+        # Meta's Reels guide shows this form in its start response example.
+        self.assert_upload_url_form("unversioned", lambda vid: f"/video-upload/{vid}")
 
 
 class PageTokenReelTest(FbReelCase):
@@ -457,30 +482,168 @@ class StartStageTest(FbReelCase):
         self.cloud.reel_start_response = lambda vid: {"video_id": "../" + vid}
         self.assert_unknown_blocked("fb_reel_start:unparseable", uploads=0)
 
+    BAD_UPLOAD_URLS = (
+        "https://evil.example/video-upload/v24.0/{vid}",
+        "https://evil.example/video-upload/{vid}",
+        "https://rupload.facebook.com.evil.example/video-upload/v24.0/{vid}",
+        "https://rupload.facebook.com.evil.example/video-upload/{vid}",
+        "https://rupload-facebook.com/video-upload/{vid}",
+        "https://graph.facebook.com/video-upload/{vid}",
+        "https://upload.facebook.com/video-upload/{vid}",
+        "https://RUPLOAD.facebook.com/video-upload/{vid}",
+        "https://rupload.facebook.com./video-upload/{vid}",
+        "HTTPS://rupload.facebook.com/video-upload/{vid}",
+        "http://rupload.facebook.com/video-upload/v24.0/{vid}",
+        "http://rupload.facebook.com/video-upload/{vid}",
+        "//rupload.facebook.com/video-upload/{vid}",
+        "/video-upload/{vid}",
+        "{vid}",
+        "https://user@rupload.facebook.com/video-upload/{vid}",
+        "https://user:pw@rupload.facebook.com/video-upload/v24.0/{vid}",
+        "https://evil.example@rupload.facebook.com/video-upload/{vid}",
+        "https://rupload.facebook.com@evil.example/video-upload/{vid}",
+        "https://rupload.facebook.com:8443/video-upload/v24.0/{vid}",
+        "https://rupload.facebook.com:443/video-upload/{vid}",
+        "https://rupload.facebook.com:/video-upload/{vid}",
+        "https://rupload.facebook.com/video-upload/v24.0/{vid}?access_token=x",
+        "https://rupload.facebook.com/video-upload/{vid}?access_token=x",
+        "https://rupload.facebook.com/video-upload/{vid}?",
+        "https://rupload.facebook.com/video-upload/v24.0/{vid}?",
+        "https://rupload.facebook.com/video-upload/{vid}#",
+        "https://rupload.facebook.com/video-upload/{vid}#frag",
+        "https://rupload.facebook.com/video-upload/v24.0/{vid}#",
+        "https://rupload.facebook.com/ig-api-upload/v24.0/{vid}",
+        "https://rupload.facebook.com/ig-api-upload/{vid}",
+        "https://rupload.facebook.com/Video-Upload/{vid}",
+        "https://rupload.facebook.com/video-upload/V24.0/{vid}",
+        "https://rupload.facebook.com/video-upload/v23.0/{vid}",
+        "https://rupload.facebook.com/video-upload/v25.0/{vid}",
+        "https://rupload.facebook.com/video-upload/v24/{vid}",
+        "https://rupload.facebook.com/video-upload/24.0/{vid}",
+        "https://rupload.facebook.com/video-upload/v24.0/999",
+        "https://rupload.facebook.com/video-upload/999",
+        "https://rupload.facebook.com/video-upload/0{vid}",
+        "https://rupload.facebook.com/video-upload/{vid}0",
+        "https://rupload.facebook.com/video-upload/{vid}/",
+        "https://rupload.facebook.com/video-upload/v24.0/{vid}/",
+        "https://rupload.facebook.com/video-upload//{vid}",
+        "https://rupload.facebook.com//video-upload/{vid}",
+        "https://rupload.facebook.com/video-upload/v24.0/v24.0/{vid}",
+        "https://rupload.facebook.com/video-upload/x/{vid}",
+        "https://rupload.facebook.com/video-upload/{vid}/v24.0",
+        "https://rupload.facebook.com/video-upload/{vid}/extra",
+        "https://rupload.facebook.com/video-upload/v24.0/{vid}/extra",
+        "https://rupload.facebook.com/video-upload/./{vid}",
+        "https://rupload.facebook.com/video-upload/../video-upload/{vid}",
+        "https://rupload.facebook.com/video-upload/v24.0/../{vid}",
+        "https://rupload.facebook.com/video-upload/%76ideo/{vid}",
+        "https://rupload.facebook.com/video-upload/v24%2E0/{vid}",
+        "https://rupload.facebook.com/video-upload/v24.0%2F{vid}",
+        "https://rupload.facebook.com/video-upload%2F{vid}",
+        "https://rupload.facebook.com/video%2Dupload/{vid}",
+        "https://rupload.facebook.com/video-upload/%31{vid}",
+        "https://rupload.facebook.com/video-upload/{vid};x",
+        "https://rupload.facebook.com/video-upload/{vid}\\",
+        "https://rupload.facebook.com\\video-upload\\{vid}",
+        " https://rupload.facebook.com/video-upload/{vid}",
+        "https://rupload.facebook.com/video-upload/{vid} ",
+        "https://rupload.facebook.com/video-upload/{vid}\n",
+        "https://rupload.facebook.com/video-upload/{vid}\x00",
+        "https://rupload.facebook.com/video-upload/１{vid}",
+        "",
+    )
+
     def test_unexpected_upload_url_never_receives_token_or_bytes(self):
-        for bad in ("https://evil.example/video-upload/v24.0/{vid}",
-                    "https://rupload.facebook.com.evil.example/video-upload/v24.0/{vid}",
-                    "https://rupload.facebook.com/ig-api-upload/v24.0/{vid}",
-                    "https://rupload.facebook.com/video-upload/v24.0/{vid}?access_token=x",
-                    "https://rupload.facebook.com:8443/video-upload/v24.0/{vid}",
-                    "http://rupload.facebook.com/video-upload/v24.0/{vid}",
-                    "https://rupload.facebook.com/video-upload/v23.0/{vid}",
-                    "https://rupload.facebook.com/video-upload/v24.0/999"):
+        bad_values = list(self.BAD_UPLOAD_URLS) + [None, 0, ["x"], {"u": "x"}, True]
+        for bad in bad_values:
             with self.subTest(bad=bad):
-                draft = f"fbr-url-{len(self.ledger.attempts())}"
-                self.repo.write_draft(draft, "facebook", "reel", FBR_TEXT, "media.mp4", FBR_MP4)
-                self.repo.commit_and_push("agent: another reel")
-                self.poster.poll_git()
-                calls_before = len(self.cloud.calls)
-                self.cloud.reel_start_response = lambda vid, bad=bad: {"video_id": vid,
-                                                                       "upload_url": bad.format(vid=vid)}
-                super().press(draft)
-                a = [x for x in self.ledger.attempts() if x.draft_id == draft][0]
+                a = self.press_new_draft(lambda vid, bad=bad: {"video_id": vid, "upload_url":
+                                                               bad.format(vid=vid) if isinstance(bad, str) else bad})
                 self.assertEqual((a.state, a.error), ("outcome_unknown", "fb_reel_start:unexpected_upload_url"))
-                self.assertTrue(a.container_id)  # video ID retained for reconciliation
-                self.assertEqual([c.host for c in self.cloud.calls[calls_before:]
-                                  if c.host != "graph.facebook.com"], [])
-                self.assertEqual(len(self.meta_posts("upload")), 0)
+        self.assertEqual(self.meta_posts("upload"), [])
+
+    def test_missing_upload_url_is_unknown_without_upload(self):
+        self.cloud.reel_start_response = lambda vid: {"video_id": vid}
+        a = self.assert_unknown_blocked("fb_reel_start:missing_upload_url", uploads=0)
+        self.assertEqual(a.error, "fb_reel_start:missing_upload_url")
+        self.assert_rejected_url_audit(a, "missing")
+
+    def test_invalid_upload_url_blocks_draft_and_keeps_video_id(self):
+        secret = "EA" + "Q" * 12 + "url" + "7" * 9  # runtime-built fake credential inside the rejected URL
+        self.cloud.reel_start_response = lambda vid: {
+            "video_id": vid, "upload_url": f"https://rupload.facebook.com/video-upload/{vid}?access_token={secret}"}
+        a = self.assert_unknown_blocked("fb_reel_start:unexpected_upload_url", uploads=0)
+        self.assert_rejected_url_audit(a, "rejected")
+        for blob in (json.dumps(self.audit.events), "\n".join(self.ledger._conn.iterdump()),
+                     json.dumps(self.result()), "\n".join(self.tg.texts())):
+            self.assertNotIn(secret, blob)
+            self.assertNotIn("access_token", blob)
+            self.assertNotIn("/video-upload/", blob)
+
+    def assert_rejected_url_audit(self, a, path_form):
+        self.assertEqual(a.container_id, self.cloud_video_id())  # video ID retained for reconciliation
+        self.assertEqual([e["phase"] for e in self.events("fb_reel_progress")], ["started"])
+        self.assertEqual([{k: e[k] for k in ("host", "path_form")} for e in self.events("fb_reel_upload_url")],
+                         [{"host": "unexpected" if path_form == "rejected" else "missing", "path_form": path_form}])
+        self.assert_url_audit_safe(a.container_id)
+        self.assertEqual(self.cloud.videos[a.container_id]["media"], None)
+
+    def cloud_video_id(self):
+        (vid,) = self.cloud.videos
+        return vid
+
+    def press_new_draft(self, start_response):
+        draft = f"fbr-url-{len(self.ledger.attempts())}"
+        self.repo.write_draft(draft, "facebook", "reel", FBR_TEXT, "media.mp4", FBR_MP4)
+        self.repo.commit_and_push("agent: another reel")
+        self.poster.poll_git()
+        calls_before = len(self.cloud.calls)
+        events_before = len(self.audit.events)
+        self.cloud.reel_start_response = start_response
+        super().press(draft)
+        a = [x for x in self.ledger.attempts() if x.draft_id == draft][0]
+        new_calls = self.cloud.calls[calls_before:]
+        self.assertTrue(a.container_id)  # video ID retained for reconciliation
+        self.assertIn(a.container_id, self.cloud.videos)
+        self.assertIsNone(self.cloud.videos[a.container_id]["media"])
+        self.assertTrue(self.ledger.block_reason(draft))
+        self.assertEqual([c.host for c in new_calls if c.host != "graph.facebook.com"], [])
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in new_calls if c.mutating_meta], ["video_reels"])
+        new_events = [e for e in self.audit.events[events_before:] if e["event"] == "fb_reel_upload_url"]
+        self.assertEqual([(e["host"], e["path_form"]) for e in new_events], [("unexpected", "rejected")])
+        self.assert_url_audit_safe(a.container_id)
+        self.assert_no_token_leak()
+        return a
+
+
+class UploadUrlFormTest(unittest.TestCase):
+    def test_exactly_two_documented_forms(self):
+        from marketing_poster.meta import fb_reel_upload_url_form as form
+        base = "https://rupload.facebook.com/video-upload/"
+        self.assertEqual(form(base + "123", "v24.0", "123"), "unversioned")
+        self.assertEqual(form(base + "v24.0/123", "v24.0", "123"), "versioned")
+        self.assertEqual(form(base + "v27.0/123", "v27.0", "123"), "versioned")  # follows the configured version
+        for url, version, vid in ((base + "v27.0/123", "v24.0", "123"), (base + "v24.0/123", "v27.0", "123"),
+                                  (base + "123", "v24.0", "1234"), (base + "123\n", "v24.0", "123\n"),
+                                  (base + "123", "v24.0", "../123"), (base + "x/123", "x", "123"),
+                                  (base + "v24.0/123", "v24.0\n", "123"), (b"https://rupload", "v24.0", "123")):
+            self.assertIsNone(form(url, version, vid), (url, version, vid))
+        for bad in StartStageTest.BAD_UPLOAD_URLS:
+            self.assertIsNone(form(bad.format(vid="123"), "v24.0", "123"), bad)
+
+    def test_rupload_refuses_query_fragment_or_extra_segments(self):
+        from marketing_poster.config import Secret
+        from marketing_poster.fakes import FakeCloud
+        from marketing_poster.meta import FB_VIDEO_UPLOAD_PREFIX, GraphClient, MetaCallError
+        cloud = FakeCloud(PAGE, IG, "r2.invalid", "pub.invalid", "bucket")
+        graph = GraphClient(cloud, Secret("fake-" + "page-token-" + str(len(FBR_MP4))), "v24.0",
+                            mutations_enabled=True)
+        for tail in ("123?", "123#", "123?access_token=x", "v24.0/123/", "a/123", "123/x", "v24.0/v24.0/123",
+                     "%31", "123\n", ""):
+            with self.subTest(tail=tail), self.assertRaises(MetaCallError) as ctx:
+                graph.rupload(FB_VIDEO_UPLOAD_PREFIX + tail, FBR_MP4, stage="probe", prefix=FB_VIDEO_UPLOAD_PREFIX)
+            self.assertEqual((ctx.exception.diag, ctx.exception.ambiguous), ("unexpected_upload_path", False))
+        self.assertEqual(cloud.calls, [])
 
 
 class UploadAndProcessingTest(FbReelCase):

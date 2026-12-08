@@ -369,7 +369,7 @@ class FakeCloud:
 
     def _video_upload(self, path, headers, body) -> HttpResponse:
         segs = path.strip("/").split("/")
-        vid = segs[-1] if len(segs) == 3 else ""
+        vid = segs[-1] if len(segs) in (2, 3) else ""  # /video-upload/[<version>/]<video-id>, as Meta documents
         if not headers.get("authorization", "").startswith("OAuth ") \
                 or self._auth_kind(headers["authorization"]) != "page":
             return self._json(400, {"error": {"code": 190}})  # only the Page's own token, OAuth scheme
