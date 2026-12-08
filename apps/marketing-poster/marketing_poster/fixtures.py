@@ -48,6 +48,62 @@ def make_mp4(duration_seconds: float = 6.0, payload: bytes = b"reel-fixture-fram
     return ftyp + _box(b"moov", _box(b"mvhd", mvhd)) + _box(b"mdat", payload)
 
 
+def _full(kind: bytes, payload: bytes, version: int = 0) -> bytes:
+    return _box(kind, bytes([version, 0, 0, 0]) + payload)
+
+
+def _trak(handler: bytes, sample_entry: bytes, timescale: int, duration: int, frames: int,
+          width: int = 0, height: int = 0, matrix=(0x10000, 0, 0, 0x10000)) -> bytes:
+    a, b, c, d = matrix
+    tkhd = _full(b"tkhd", struct.pack(">IIIII", 0, 0, 1, 0, duration) + b"\x00" * 16
+                 + struct.pack(">iiiiiiiii", a, b, 0, c, d, 0, 0, 0, 0x40000000)
+                 + struct.pack(">II", width << 16, height << 16))
+    mdhd = _full(b"mdhd", struct.pack(">IIII", 0, 0, timescale, duration) + b"\x55\xc4\x00\x00")
+    hdlr = _full(b"hdlr", b"\x00" * 4 + handler + b"\x00" * 12 + b"fixture\x00")
+    stsd = _full(b"stsd", struct.pack(">I", 1) + sample_entry)
+    stts = _full(b"stts", struct.pack(">III", 1, frames, duration // frames if frames else 0))
+    stbl = _box(b"stbl", stsd + stts + _full(b"stsz", struct.pack(">II", 0, 0)))
+    return _box(b"trak", tkhd + _box(b"mdia", mdhd + hdlr + _box(b"minf", stbl)))
+
+
+def _visual_entry(codec: bytes, width: int, height: int, config: bytes, extra: bytes = b"") -> bytes:
+    body = (b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 16 + struct.pack(">HH", width, height)
+            + struct.pack(">IIIH", 0x00480000, 0x00480000, 0, 1) + b"\x00" * 32 + struct.pack(">Hh", 24, -1))
+    return _box(codec, body + _box(config, b"\x01fixture-config") + extra)
+
+
+def _esds(object_type: int = 0x40, audio_object_type: int = 2) -> bytes:
+    dsi = bytes([(audio_object_type << 3) | 0x01, 0x90])
+    dec = bytes([object_type, 0x15]) + b"\x00" * 11 + bytes([0x05, len(dsi)]) + dsi
+    es = struct.pack(">HB", 1, 0) + bytes([0x04, len(dec)]) + dec + bytes([0x06, 1, 2])
+    return _full(b"esds", bytes([0x03, len(es)]) + es)
+
+
+def make_reel_mp4(duration_seconds: float = 8.0, width: int = 1080, height: int = 1920, fps: float = 30.0,
+                  video_codec: bytes = b"avc1", audio: Optional[bytes] = b"mp4a", audio_object_type: int = 2,
+                  matrix=(0x10000, 0, 0, 0x10000), extra_traks: bytes = b"", moov_extra: bytes = b"",
+                  visual_extra: bytes = b"",
+                  payload: bytes = b"reel-fixture-frames") -> bytes:
+    """Structural MP4 with real sample tables (no decodable frames) for the Reel probe."""
+    ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 0x200) + b"isomiso2avc1mp41")
+    timescale = 1000
+    mvhd = (b"\x00\x00\x00\x00" + struct.pack(">IIII", 0, 0, timescale, int(duration_seconds * timescale))
+            + b"\x00\x01\x00\x00" + b"\x01\x00" + b"\x00" * 10 + b"\x00" * 36 + b"\x00" * 24 + struct.pack(">I", 3))
+    v_scale = 90000
+    frames = round(duration_seconds * fps)
+    config = b"hvcC" if video_codec in (b"hvc1", b"hev1") else b"avcC"
+    video = _trak(b"vide", _visual_entry(video_codec, width, height, config, visual_extra), v_scale,
+                  frames * round(v_scale / fps) if frames else int(duration_seconds * v_scale), frames,
+                  width, height, matrix)
+    tracks = video
+    if audio is not None:
+        entry = _box(audio, b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8
+                     + struct.pack(">HHHHI", 2, 16, 0, 0, 48000 << 16) + _esds(audio_object_type=audio_object_type))
+        tracks += _trak(b"soun", entry, 48000, int(duration_seconds * 48000), int(duration_seconds * 48000) // 1024)
+    moov = _box(b"moov", _box(b"mvhd", mvhd) + tracks + extra_traks + moov_extra)
+    return ftyp + moov + _box(b"mdat", payload)
+
+
 class FixtureRepo:
     """A local bare 'origin' plus an agent-side working clone that writes drafts."""
 

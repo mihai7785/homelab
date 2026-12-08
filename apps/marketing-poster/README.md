@@ -15,8 +15,43 @@ constructs a Meta client, never uploads to R2 and never writes `poster-results`.
 | facebook  | `feed_post` | JPEG or PNG + text (`/{page}/photos`, bytes as multipart `source`) |
 | instagram | `feed_post` | **JPEG only** + caption (temporary R2 `r2.dev` URL; PNG is rejected, never converted) |
 | instagram | `reel`      | MP4 + caption (resumable upload to `rupload.facebook.com`, no R2) |
+| facebook  | `reel`      | MP4 + description, Page Reel, audience **Public** (`/{page}/video_reels`, direct binary upload, no R2) |
 
 Anything else is rejected and reported on Telegram without a Publish button.
+
+### Facebook Page Reel (`facebook`/`reel`)
+
+Contract: `docs/operations/marketing-poster-facebook-reels.md` (spec PR #30). The Instagram rules are not changed
+(the generic header-only MP4 check still applies there, 3–900 s).
+
+- Draft gate (`drafts.py`, `media.py`): `video/mp4`, `.mp4`, `media_type=video`, ≤ 50,000,000 B, description
+  ≤ 2,200 characters (conservative: Meta documents none), **3–90 s**. A bounded stdlib sample-table probe
+  (`media.video_profile`, ≤ 4096 boxes, no decoding, no subprocess, no ffmpeg) must positively establish: one
+  non-fragmented video track `avc1`/`avc3` (with `avcC`) or `hvc1`/`hev1` (with `hvcC`); display size after
+  the `tkhd` rotation (only 0/90/180/270° matrices) portrait 9:16 ±1 %, ≥ 540×960, coded sample-entry size
+  agreeing with the `tkhd` size, square pixels (`pasp` 1:1 if present); average 23.97–60 fps from
+  `stts`/`mdhd`; at most one audio track, `mp4a` with an `esds` proving MPEG-4 AAC LC (object type 2). Other
+  handlers than `vide`/`soun`/`meta`/`tmcd` are rejected. This proves container metadata only, never that Meta
+  will accept the stream; anything unprovable is rejected, never transcoded.
+- Token: every Reel request (start, upload, status, finish, read-back) uses only the configured Page's own token
+  from `MetaPublisher._page_graph` (as Facebook photos); it is derived and verified read-only after the callback recheck
+  and before the first-mutation guard, and a missing/duplicate/unverified Page token or missing `CREATE_CONTENT` ⇒ `failed`
+  `fb_page_token:<code>` (scheduled: `cancelled`) with no Meta mutation. Instagram keeps the system-user token.
+- Publication (`meta.FacebookReel`): recheck → `POST /{page}/video_reels upload_phase=start` → the returned
+  `video_id` is persisted (`ledger.record_progress`: existing `container_id` column, phase in `error` as
+  `progress:<phase>`; no schema change) → the returned `upload_url` must equal exactly
+  `https://rupload.facebook.com/video-upload/<version>/<video_id>` → binary POST of the snapshot bytes with
+  `Authorization: OAuth`, `offset: 0`, `file_size` → `GET /<video_id>?fields=status` until upload and
+  processing are `complete` → recheck again → phase `finish_sent` persisted → `upload_phase=finish`,
+  `video_state=PUBLISHED`, `description=<exact caption>` **once** → read-back of `status,published,description,
+  permalink_url,privacy`. `published` only with publishing `complete`, `published=true`, byte-exact
+  description and privacy `EVERYONE` (all must be read back; the exact-caption comparison and the read-back
+  fields must be confirmed against live Graph behaviour at the deployment gate).
+- Outcomes: definitive rejection of `start`/upload, processing `error` or a failed recheck, all before `finish` ⇒
+  `failed` (nothing can be published; the video ID is kept). Any `finish` error, even a 4xx, ⇒ `outcome_unknown`. Timeout/5xx/rate limit/unparseable answer at any stage, unexpected upload URL, processing not
+  confirmed, contradictory or missing read-back ⇒ `outcome_unknown` + draft blocked, video ID kept. A crash
+  after `start` recovers as `outcome_unknown` with `interrupted_during_publish:<phase>`. Nothing is retried or
+  resumed automatically; read-only status reads may resolve an ambiguous `finish` only with full proof.
 
 ## v2 scheduling (`scheduled_at`)
 
