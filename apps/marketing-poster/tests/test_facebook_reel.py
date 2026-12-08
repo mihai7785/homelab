@@ -11,14 +11,12 @@ from marketing_poster.fixtures import _box, make_mp4, make_reel_mp4
 from marketing_poster.gitrepo import SubprocessGit
 from marketing_poster.media import MediaError, video_profile
 
-from tests.helpers import OWNER, PAGE, PosterTestCase, REEL_ID, REEL_MP4, REEL_TEXT
+from tests.helpers import IG, IG_ID, OWNER, PAGE, PosterTestCase, REEL_ID, REEL_MP4, REEL_TEXT
 from tests.test_scheduled_service import HOUR, bucharest_iso
 
 FBR_ID = "2026-12-03-fb-reel"
 FBR_TEXT = "Reel FocaLabs 🎬 — 60 de secunde\n#focalabs\n".encode("utf-8")
 FBR_MP4 = make_reel_mp4(12.0, payload=b"\x00\xffexact-reel-bytes\r\n\x00")
-# Same runtime value as the fixture Secret in tests/helpers.py, assembled so no token-shaped literal is committed.
-TOKEN = "".join(("EAA", "FIXTURE", "TOKEN") + ("FIXTURE", "TOKEN"))
 SPEC = FORMATS[("facebook", "reel")]
 
 
@@ -186,10 +184,23 @@ class FbReelCase(PosterTestCase):
         return json.loads(raw) if raw else None
 
     def assert_no_token_leak(self):
-        for c in self.cloud.calls:
-            self.assertNotIn(TOKEN, c.url)
-        self.assertNotIn(TOKEN, json.dumps(self.audit.events, ensure_ascii=False))
-        self.assertFalse(any(TOKEN in t for t in self.tg.texts()))
+        """Neither synthetic token (system user's, Page's) in a URL, header copy, audit, ledger or Telegram."""
+        audit = json.dumps(self.audit.events, ensure_ascii=False)
+        ledger = "\n".join(self.ledger._conn.iterdump())
+        for token in (self.cloud.system_token, self.cloud.page_token):
+            for c in self.cloud.calls:
+                self.assertNotIn(token, c.url)
+                self.assertNotIn(token, json.dumps(c.headers))
+            self.assertNotIn(token, audit)
+            self.assertNotIn(token, ledger)
+            self.assertFalse(any(token in t for t in self.tg.texts()))
+
+    def reel_calls(self):
+        """Every Meta request about the Reel: video_reels start/finish, the binary upload, video reads."""
+        video_ids = set(self.cloud.videos)
+        return [c for c in self.cloud.meta_calls()
+                if c.path.endswith("/video_reels") or c.path.startswith("/video-upload/")
+                or c.path.rsplit("/", 1)[-1] in video_ids]
 
     def assert_unknown_blocked(self, error_prefix, starts=1, uploads=1, finishes=0, press=True, cards=1):
         if press:
@@ -249,7 +260,8 @@ class HappyPathTest(FbReelCase):
         self.assertEqual(a.container_id, video_id)
         self.assertEqual(a.permalink, f"https://www.facebook.com/reel/{video_id}")
         meta = [(c.method, c.host, c.path) for c in self.cloud.calls
-                if c.host in ("graph.facebook.com", "rupload.facebook.com") and not c.path.endswith(PAGE)]
+                if c.host in ("graph.facebook.com", "rupload.facebook.com")
+                and not c.path.endswith((PAGE, "/me", "/me/accounts"))]  # token/identity reads: see PageTokenReelTest
         self.assertEqual(meta, [
             ("POST", "graph.facebook.com", f"/v24.0/{PAGE}/video_reels"),
             ("POST", "rupload.facebook.com", f"/v24.0/{video_id}".join(["/video-upload", ""])),
@@ -260,8 +272,9 @@ class HappyPathTest(FbReelCase):
         upload = self.meta_posts("upload")[0]
         self.assertEqual(upload.url, f"https://rupload.facebook.com/video-upload/v24.0/{video_id}")
         self.assertEqual(upload.body, FBR_MP4)
-        self.assertEqual((upload.headers["Authorization"], upload.headers["offset"], upload.headers["file_size"]),
-                         (f"OAuth {TOKEN}", "0", str(len(FBR_MP4))))
+        self.assertEqual((upload.auth, upload.headers["offset"], upload.headers["file_size"]),
+                         ("page", "0", str(len(FBR_MP4))))
+        self.assertNotIn("authorization", upload.headers)  # the fake never keeps the raw credential
         self.assertEqual(self.cloud.reel_forms, [
             {"upload_phase": "start"},
             {"upload_phase": "finish", "video_id": video_id, "video_state": "PUBLISHED",
@@ -293,6 +306,135 @@ class HappyPathTest(FbReelCase):
         self.cloud.reel_start_response = lambda vid: {"video_id": vid}
         self.press(FBR_ID)
         self.assertEqual(self.attempt().state, "published")
+
+
+class PageTokenReelTest(FbReelCase):
+    """Offline token-flow evidence (fake Meta, synthetic tokens): which token each request carried."""
+
+    def test_every_reel_request_uses_the_verified_page_token(self):
+        self.press(FBR_ID)
+        a = self.attempt()
+        self.assertEqual(a.state, "published", a.error)
+        meta = [(c.method, c.path.split("/", 2)[-1], c.auth) for c in self.cloud.meta_calls()]
+        accounts = meta.index(("GET", "me/accounts", "system"))
+        page_me = meta.index(("GET", "me", "page"))
+        start = meta.index(("POST", f"{PAGE}/video_reels", "page"))
+        self.assertLess(accounts, page_me)
+        self.assertLess(page_me, start)
+        reel = self.reel_calls()
+        self.assertEqual(len(reel), 5)  # start, upload, status, finish, read-back
+        self.assertEqual({c.auth for c in reel}, {"page"})
+        stages = [(c.method, c.host, c.path.rsplit("/", 1)[-1]) for c in reel]
+        self.assertEqual([s[0] for s in stages], ["POST", "POST", "GET", "POST", "GET"])
+        self.assertEqual(stages[1][1], "rupload.facebook.com")
+        self.assertEqual([c.auth for c in self.cloud.mutating_meta_calls()], ["page"] * 3)
+        # The system-user token only reads accounts and the guard's Page/IG identity; never a Reel.
+        self.assertTrue({c.path.rsplit("/", 1)[-1] for c in self.cloud.meta_calls() if c.auth == "system"}
+                        <= {"accounts", PAGE})
+        self.assert_no_token_leak()
+
+    def test_fake_rejects_system_token_on_reel_endpoints(self):
+        # Guards the evidence above: the fake would reject a system-token Reel request.
+        from marketing_poster.config import Secret
+        from marketing_poster.meta import GraphClient, MetaCallError
+        graph = GraphClient(self.cloud, Secret(self.cloud.system_token), "v24.0", mutations_enabled=True)
+        with self.assertRaises(MetaCallError) as ctx:
+            graph.post(f"{PAGE}/video_reels", {"upload_phase": "start"}, stage="probe")
+        self.assertFalse(ctx.exception.ambiguous)
+        self.assertEqual(self.cloud.videos, {})
+        # A video started with the Page token is still refused upload/read with the system token.
+        page = GraphClient(self.cloud, Secret(self.cloud.page_token), "v24.0", mutations_enabled=True)
+        vid = page.post(f"{PAGE}/video_reels", {"upload_phase": "start"}, stage="probe")["video_id"]
+        with self.assertRaises(MetaCallError) as ctx:
+            graph.rupload(f"https://rupload.facebook.com/video-upload/v24.0/{vid}", FBR_MP4, stage="probe",
+                          prefix="https://rupload.facebook.com/video-upload/")
+        self.assertFalse(ctx.exception.ambiguous)
+        self.assertIsNone(self.cloud.videos[vid]["media"])
+        with self.assertRaises(MetaCallError):
+            graph.get(vid, "status", stage="probe")
+
+    def assert_page_token_failed(self, code):
+        a = self.attempt()
+        self.assertEqual((a.state, a.error), ("failed", "fb_page_token:" + code))
+        self.assertEqual(self.cloud.mutating_meta_calls(), [])
+        self.assertEqual(self.reel_calls(), [])
+        self.assertNotIn("meta_first_mutation", [e["stage"] for e in self.events("recheck_ok")])
+        self.assertIsNone(self.ledger.slot_owner(FBR_ID))
+        self.assertIsNone(self.ledger.block_reason(FBR_ID))
+        self.assertEqual(self.result()["state"], "failed")
+        self.assert_no_token_leak()
+
+    def test_missing_page_fails_closed_before_any_mutation(self):
+        self.cloud.accounts_override = {"data": []}
+        self.press(FBR_ID)
+        self.assert_page_token_failed("page_not_found")
+
+    def test_page_token_identity_mismatch_fails_closed(self):
+        self.cloud.page_me_id = "100000000000002"
+        self.press(FBR_ID)
+        self.assert_page_token_failed("page_identity_mismatch")
+
+    def test_page_without_create_content_fails_closed(self):
+        self.cloud.accounts_override = {"data": [{"id": PAGE, "access_token": self.cloud.page_token,
+                                                  "tasks": ["ANALYZE"]}]}
+        self.press(FBR_ID)
+        self.assert_page_token_failed("page_task_missing")
+
+    def test_duplicate_page_entry_fails_closed(self):
+        entry = {"id": PAGE, "access_token": self.cloud.page_token, "tasks": ["CREATE_CONTENT"]}
+        self.cloud.accounts_override = {"data": [entry, dict(entry)]}
+        self.press(FBR_ID)
+        self.assert_page_token_failed("page_duplicate")
+
+    def test_paginated_accounts_fail_closed(self):
+        self.cloud.accounts_override = {"data": [{"id": PAGE, "access_token": self.cloud.page_token,
+                                                  "tasks": ["CREATE_CONTENT"]}],
+                                        "paging": {"next": "https://graph.facebook.com/next-page"}}
+        self.press(FBR_ID)
+        self.assert_page_token_failed("accounts_paginated")
+
+    def test_malformed_page_token_fails_closed(self):
+        self.cloud.accounts_override = {"data": [{"id": PAGE, "access_token": "not a token",
+                                                  "tasks": ["CREATE_CONTENT"]}]}
+        self.press(FBR_ID)
+        self.assert_page_token_failed("page_token_invalid")
+
+    def test_accounts_read_error_fails_closed(self):
+        self.cloud.fail["fb_page_accounts"] = "http500"
+        self.press(FBR_ID)
+        a = self.attempt()
+        self.assertTrue(a.error.startswith("fb_page_token:accounts_unavailable"), a.error)
+        self.assertEqual(self.cloud.mutating_meta_calls(), [])
+
+    def test_instagram_keeps_system_token_next_to_fb_reel(self):
+        self.add_standard_drafts()
+        self.poster.poll_git()
+        self.press(IG_ID)
+        self.press(REEL_ID)
+        self.press(FBR_ID)
+        self.assertEqual({a.draft_id: a.state for a in self.ledger.attempts()},
+                         {IG_ID: "published", REEL_ID: "published", FBR_ID: "published"})
+        ig = [c for c in self.cloud.meta_calls() if f"/{IG}/" in c.path or "/ig-api-upload/" in c.path]
+        self.assertTrue(ig)
+        self.assertEqual({c.auth for c in ig}, {"system"})
+        self.assertEqual({c.auth for c in self.reel_calls()}, {"page"})
+        self.assert_no_token_leak()
+
+    def test_null_scheduled_at_is_immediate_and_uses_page_token(self):
+        # #32: JSON null scheduled_at behaves exactly like absent (immediate card, same hash).
+        draft = "2026-12-08-fb-reel-null"
+        self.repo.write_draft(draft, "facebook", "reel", FBR_TEXT, "media.mp4", FBR_MP4,
+                              meta={"scheduled_at": None})
+        self.repo.commit_and_push("agent: null schedule reel")
+        self.poster.poll_git()
+        card = self.tg.latest_card(draft)
+        self.assertNotIn("Programat", card["text"])
+        self.assertEqual(self.ledger.open_cards()[-1].content_hash,
+                         content_hash_v2(draft, "facebook", "reel", "media.mp4", None, FBR_TEXT, FBR_MP4))
+        self.press(draft)
+        a = [x for x in self.ledger.attempts() if x.draft_id == draft][0]
+        self.assertEqual((a.state, a.kind), ("published", "immediate"))
+        self.assertEqual({c.auth for c in self.reel_calls()}, {"page"})
 
 
 class StartStageTest(FbReelCase):
@@ -604,6 +746,17 @@ class ScheduledFbReelTest(FbReelCase):
         self.clock_value = self.due
         self.poster.run_due()
         self.assertEqual(self.meta_posts(), [])
+
+    def test_page_token_failure_at_due_cancels_without_mutation(self):
+        self.press(FBR_ID)
+        self.cloud.accounts_override = {"data": []}
+        self.clock_value = self.due
+        self.poster.run_due()
+        a = self.attempt()
+        self.assertEqual((a.state, a.error), ("cancelled", "fb_page_token:page_not_found"))
+        self.assertEqual(self.meta_posts(), [])
+        self.assertIsNone(self.ledger.slot_owner(FBR_ID))
+        self.assertIsNone(self.result())
 
     def test_missed_slot_is_never_caught_up(self):
         self.press(FBR_ID)

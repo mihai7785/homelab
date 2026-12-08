@@ -33,6 +33,10 @@ Contract: `docs/operations/marketing-poster-facebook-reels.md` (spec PR #30). Th
   `stts`/`mdhd`; at most one audio track, `mp4a` with an `esds` proving MPEG-4 AAC LC (object type 2). Other
   handlers than `vide`/`soun`/`meta`/`tmcd` are rejected. This proves container metadata only, never that Meta
   will accept the stream; anything unprovable is rejected, never transcoded.
+- Token: every Reel request (start, upload, status, finish, read-back) uses only the configured Page's own token
+  from `MetaPublisher._page_graph` (as Facebook photos); it is derived and verified read-only after the callback recheck
+  and before the first-mutation guard, and a missing/duplicate/unverified Page token or missing `CREATE_CONTENT` ⇒ `failed`
+  `fb_page_token:<code>` (scheduled: `cancelled`) with no Meta mutation. Instagram keeps the system-user token.
 - Publication (`meta.FacebookReel`): recheck → `POST /{page}/video_reels upload_phase=start` → the returned
   `video_id` is persisted (`ledger.record_progress`: existing `container_id` column, phase in `error` as
   `progress:<phase>`; no schema change) → the returned `upload_url` must equal exactly

@@ -579,14 +579,18 @@ class FacebookReel:
     """One Facebook Page Reel: start -> direct binary upload -> processing ->
     finish (exactly once) -> read-back. Each provider ID/phase is persisted
     through `progress` before the next mutation. Nothing is ever re-sent: once
-    a request may have reached Meta, an unproven outcome is outcome_unknown."""
+    a request may have reached Meta, an unproven outcome is outcome_unknown.
+
+    Every Reel request (start, upload, status, finish, read-back) uses only the
+    configured Page's own token from MetaPublisher._page_graph; the system-user
+    client (Instagram, identity checks) is never used for the Page here."""
 
     STATUS_FIELDS = "status"
     READBACK_FIELDS = "status,published,description,permalink_url,privacy"
 
     def __init__(self, publisher: MetaPublisher, snap, guard: Guard, progress: Progress):
         self.p = publisher
-        self.graph = publisher.graph
+        self.graph: Optional[GraphClient] = None  # the Page token client, set by run() before any mutation
         self.snap = snap
         self.guard = guard
         self.progress = progress
@@ -615,6 +619,11 @@ class FacebookReel:
     def run(self) -> PublishResult:
         if self.snap.media_mime != "video/mp4":
             return PublishResult("failed", error="reel_requires_mp4")
+        # Read-only and before the guard: without a verified Page token there is no Meta mutation.
+        try:
+            self.graph = self.p._page_graph()
+        except PageTokenUnavailable as exc:
+            return PublishResult("failed", error=f"fb_page_token:{exc.code}")
         self.guard("meta_first_mutation")
         try:
             resp = self.graph.post(f"{self.p.page_id}/video_reels", {"upload_phase": "start"},
@@ -638,7 +647,7 @@ class FacebookReel:
             up = self.graph.rupload(expected, self.snap.media, stage="fb_reel_upload", prefix=FB_VIDEO_UPLOAD_PREFIX)
         except MetaCallError as exc:
             # Without `finish` nothing is published, but an uncertain upload is never resumed blindly.
-            return self._result("outcome_unknown" if exc.ambiguous else "failed", f"{exc.stage}:{exc.code}")
+            return self._result("outcome_unknown" if exc.ambiguous else "failed", f"{exc.stage}:{exc.diag}")
         if up.get("success") is not True:
             return self._unknown("fb_reel_upload:no_success")
         stop = self._note("uploaded")
@@ -688,13 +697,13 @@ class FacebookReel:
             proof = self._readback()
             if proof.state == "published":
                 if not exc.ambiguous:
-                    return self._unknown(f"contradictory:{exc.stage}:{exc.code}", meta_id=self.video_id,
+                    return self._unknown(f"contradictory:{exc.stage}:{exc.diag}", meta_id=self.video_id,
                                          permalink=proof.permalink)
                 proof.error = "resolved_by_readback"
                 return proof
             # Publishing is asynchronous: once `finish` may have reached Meta, an error
             # (even a definitive one) cannot prove the Reel will never appear.
-            return self._unknown(f"{exc.stage}:{exc.code}")
+            return self._unknown(f"{exc.stage}:{exc.diag}")
         if resp.get("success") is not True:
             return self._unknown("fb_reel_finish:no_success", meta_id=self.video_id)
         return self._readback()

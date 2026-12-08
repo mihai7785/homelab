@@ -240,6 +240,8 @@ class FakeCloud:
                     return self._json(500, {"error": {"code": 2, "is_transient": True}})
                 return self._json(200, {"id": self.page_id, "instagram_business_account": {"id": self.identity_ig}})
             if obj in self.videos:
+                if auth != "page":  # Reel status/read-back is read with the Page token only
+                    return self._json(400, {"error": {"code": 190}})
                 return self._video_get(obj, query)
             if obj in self.containers:
                 return self._json(200, {"status_code": self.containers[obj]["status"], "id": obj})
@@ -267,6 +269,9 @@ class FakeCloud:
                 return self._json(200, {"id": pid, "post_id": f"{self.page_id}_{pid}"})
             return self._behave("fb_photo", effect)
         if segs == [self.page_id, "video_reels"]:
+            if auth != "page":  # Page Reels accept only the Page's own token
+                return self._json(403, {"error": {"code": 200, "type": "OAuthException", "message":
+                                                  "(#200) Requires pages_manage_posts permission"}})
             return self._video_reels({k: v.decode() for k, v in form.items()}, path.strip("/").split("/")[0])
         if auth != "system":  # Instagram never accepts the Page token here
             return self._json(400, {"error": {"code": 190}})
@@ -365,8 +370,10 @@ class FakeCloud:
     def _video_upload(self, path, headers, body) -> HttpResponse:
         segs = path.strip("/").split("/")
         vid = segs[-1] if len(segs) == 3 else ""
-        if not headers.get("authorization", "").startswith("OAuth ") or headers.get("offset") != "0" \
-                or headers.get("file_size") != str(len(body)) or vid not in self.videos:
+        if not headers.get("authorization", "").startswith("OAuth ") \
+                or self._auth_kind(headers["authorization"]) != "page":
+            return self._json(400, {"error": {"code": 190}})  # only the Page's own token, OAuth scheme
+        if headers.get("offset") != "0" or headers.get("file_size") != str(len(body)) or vid not in self.videos:
             return self._json(400, {"error": {"code": 100}})
 
         def effect():
