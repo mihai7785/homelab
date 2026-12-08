@@ -5,8 +5,12 @@ grafana:
     ingressClassName: traefik
     annotations:
       cert-manager.io/cluster-issuer: homelab-ca-issuer
+    # 7go.dev alias: NPM terminates TLS and forwards plain HTTP to Traefik :80.
+    # Keep homelab.local first (chart derives domain/externalUrl from hosts[0]);
+    # tls.hosts stays homelab.local-only so cert-manager issues no new cert.
     hosts:
       - grafana.homelab.local
+      - grafana.7go.dev
     tls:
       - secretName: grafana-tls
         hosts:
@@ -36,8 +40,12 @@ prometheus:
     ingressClassName: traefik
     annotations:
       cert-manager.io/cluster-issuer: homelab-ca-issuer
+    # 7go.dev alias: NPM terminates TLS and forwards plain HTTP to Traefik :80.
+    # Keep homelab.local first (chart derives domain/externalUrl from hosts[0]);
+    # tls.hosts stays homelab.local-only so cert-manager issues no new cert.
     hosts:
       - prometheus.homelab.local
+      - prometheus.7go.dev
     tls:
       - secretName: prometheus-tls
         hosts:
@@ -48,8 +56,12 @@ alertmanager:
     ingressClassName: traefik
     annotations:
       cert-manager.io/cluster-issuer: homelab-ca-issuer
+    # 7go.dev alias: NPM terminates TLS and forwards plain HTTP to Traefik :80.
+    # Keep homelab.local first (chart derives domain/externalUrl from hosts[0]);
+    # tls.hosts stays homelab.local-only so cert-manager issues no new cert.
     hosts:
       - alertmanager.homelab.local
+      - alertmanager.7go.dev
     tls:
       - secretName: alertmanager-tls
         hosts:

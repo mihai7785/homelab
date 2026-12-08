@@ -45,3 +45,21 @@ spec:
           kind: TraefikService
   tls:
     secretName: traefik-tls
+---
+# 7go.dev alias: NPM terminates TLS (wildcard cert) and forwards plain HTTP to
+# Traefik :80 preserving Host. No redirect middleware here (would loop) and no
+# TLS/Certificate change. Landing page: https://traefik.7go.dev/dashboard/
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: traefik-dashboard-7go
+  namespace: traefik
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: Host(`traefik.7go.dev`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))
+      kind: Rule
+      services:
+        - name: api@internal
+          kind: TraefikService

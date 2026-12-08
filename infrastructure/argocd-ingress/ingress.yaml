@@ -45,3 +45,21 @@ spec:
     kind: ClusterIssuer
   dnsNames:
     - argocd.homelab.local
+---
+# 7go.dev alias: NPM terminates TLS (wildcard cert) and forwards plain HTTP to
+# Traefik :80 preserving Host. No redirect middleware here (would loop) and no
+# TLS/Certificate change.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: argocd-7go
+  namespace: argocd
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: Host(`argocd.7go.dev`)
+      kind: Rule
+      services:
+        - name: argocd-server
+          port: 80
