@@ -301,6 +301,68 @@ def fb_reel_upload_url_form(url, version: str, video_id: str) -> Optional[str]:
     return None
 
 
+# Fixed, ordered rejection reasons; nothing from the URL itself is ever audited.
+_FB_UPLOAD_URL_REASONS = ("scheme", "userinfo", "port", "host", "path", "query", "fragment",
+                          "control_or_space", "non_ascii", "unparseable")
+_C0_OR_SPACE = "".join(map(chr, range(0x21)))
+
+
+def fb_reel_upload_url_audit(url, version: str, video_id: str) -> Dict[str, str]:
+    """Fixed diagnostic labels for a returned upload URL: domain class, path form and rejection reasons.
+
+    Diagnostic only; `fb_reel_upload_url_form` alone decides acceptance. Values come from fixed vocabularies so
+    no host, userinfo, port, query, fragment, path or video ID from the response is ever copied."""
+    if not isinstance(url, str):
+        return {"host": "not_string", "path_form": "missing", "reasons": "not_string"}
+    form = fb_reel_upload_url_form(url, version, video_id)
+    if form is not None:
+        return {"host": FB_VIDEO_UPLOAD_HOST, "path_form": form, "reasons": "none"}
+    flags = set()
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        flags.add("control_or_space")
+    if not url.isascii():
+        flags.add("non_ascii")
+    if "?" in url:
+        flags.add("query")
+    if "#" in url:
+        flags.add("fragment")
+    if not url.lstrip(_C0_OR_SPACE).startswith("https://"):
+        flags.add("scheme")
+    try:
+        # No `.port` access: a bad port is flagged below without discarding the host and path labels.
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname or ""
+    except ValueError:
+        flags.add("unparseable")
+        return {"host": "unparseable", "path_form": "other_path",
+                "reasons": ",".join(r for r in _FB_UPLOAD_URL_REASONS if r in flags)}
+    hostport = parts.netloc.rpartition("@")[2]
+    if "@" in parts.netloc:
+        flags.add("userinfo")
+    if ":" in hostport.rpartition("]")[2]:
+        flags.add("port")
+    if hostport.partition(":")[0] != FB_VIDEO_UPLOAD_HOST:
+        flags.add("host")  # any byte difference, including case or a trailing dot
+    if not hostname:
+        host = "no_host"
+    elif hostname in (FB_VIDEO_UPLOAD_HOST, "graph.facebook.com"):
+        host = hostname
+    elif hostname == "facebook.com" or hostname.endswith(".facebook.com"):
+        host = "other_facebook_com"
+    else:
+        host = "other_host"
+    path_form = "other_path"
+    if _GRAPH_VERSION_RE.fullmatch(version) and _ID_RE.fullmatch(video_id):
+        if parts.path == f"/video-upload/{video_id}":
+            path_form = "unversioned"
+        elif parts.path == f"/video-upload/{version}/{video_id}":
+            path_form = "versioned"
+    if path_form == "other_path":
+        flags.add("path")
+    reasons = ",".join(r for r in _FB_UPLOAD_URL_REASONS if r in flags) or "other"
+    return {"host": host, "path_form": path_form, "reasons": reasons}
+
+
 def _config_issue(resp: dict) -> Optional[str]:
     """Non-empty config_issue, or a non-success caption attachment status."""
     issue = resp.get("config_issue")
@@ -660,14 +722,14 @@ class FacebookReel:
             return stop
         upload_url = resp.get("upload_url")
         path_form = fb_reel_upload_url_form(upload_url, self.graph.version, video_id)
+        # Only fixed labels are audited: never the returned URL, its query or the video ID inside it.
+        missing = "upload_url" not in resp
+        labels = ({"host": "missing", "path_form": "missing", "reasons": "missing"} if missing
+                  else fb_reel_upload_url_audit(upload_url, self.graph.version, video_id))
+        self.p.audit.event("fb_reel_upload_url", **labels)
         if path_form is None:
-            # Only fixed labels are audited: never the returned URL, its query or the video ID inside it.
-            missing = "upload_url" not in resp
-            self.p.audit.event("fb_reel_upload_url", host="missing" if missing else "unexpected",
-                               path_form="missing" if missing else "rejected")
             return self._unknown("fb_reel_start:missing_upload_url" if missing
                                  else "fb_reel_start:unexpected_upload_url")
-        self.p.audit.event("fb_reel_upload_url", host=FB_VIDEO_UPLOAD_HOST, path_form=path_form)
         try:
             # The returned URL verbatim: it is byte-equal to one of the two documented forms.
             up = self.graph.rupload(upload_url, self.snap.media, stage="fb_reel_upload",
