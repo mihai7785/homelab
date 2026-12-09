@@ -47,7 +47,11 @@ Contract: `docs/operations/marketing-poster-facebook-reels.md` (spec PR #30). Th
   `other_host`, `no_host`, `unparseable`, `not_string`, `missing`), `path_form` (`unversioned`/`versioned` when
   the path alone is `/video-upload/[<configured version>/]<video_id>`, else `other_path`/`missing`) and
   `reasons` (`none` when accepted, else e.g. `scheme`, `userinfo`, `port`, `host`, `path`, `query`, `fragment`,
-  `control_or_space`, `non_ascii`); never the URL, hostname text, userinfo, query, path or video ID → binary POST of the
+  `control_or_space`, `non_ascii`), plus `path_shape`: the path only, digit runs as `<n>` (e.g.
+  `/video-upload/<n>/<n>`), segments containing `%` as `<pct>` (never decoded), any other segment that is not a known structural literal
+  as `<seg>`, or one fixed label (`<missing>`, `<not_string>`, `<unparseable>`, `<empty>`, `<too_long>`,
+  `<too_many_segments>`, `<control>`, `<non_ascii>`); never the URL, hostname text, userinfo, query, fragment, raw
+  path or video ID → binary POST of the
   snapshot bytes to that returned URL, unchanged, with
   `Authorization: OAuth`, `offset: 0`, `file_size` → `GET /<video_id>?fields=status` until upload and
   processing are `complete` → recheck again → phase `finish_sent` persisted → `upload_phase=finish`,

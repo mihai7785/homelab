@@ -1,6 +1,7 @@
 """Facebook Page Reel (platform=facebook, format=reel): probe, drafts, card,
 offline live path and every ambiguous stage. No network, no credentials."""
 import json
+import re
 import struct
 import unittest
 
@@ -221,13 +222,13 @@ class FbReelCase(PosterTestCase):
 
     def assert_url_audit_safe(self, video_id):
         for e in self.events("fb_reel_upload_url"):
-            self.assertEqual(set(e) - {"ts", "event_id", "event"}, {"host", "path_form", "reasons"})
+            self.assertEqual(set(e) - {"ts", "event_id", "event"}, {"host", "path_form", "path_shape", "reasons"})
             self.assertIn(e["host"], URL_AUDIT_HOSTS)
             self.assertIn(e["path_form"], URL_AUDIT_PATH_FORMS)
             self.assertTrue(set(e["reasons"].split(",")) <= URL_AUDIT_REASONS, e["reasons"])
+            assert_safe_path_shape(self, e["path_shape"])
             raw = json.dumps(e)
             self.assertNotIn("https:", raw)
-            self.assertNotIn("/video-upload", raw)
             self.assertNotIn(video_id, raw)
 
     def assert_calls(self, starts, uploads, finishes):
@@ -323,8 +324,10 @@ class HappyPathTest(FbReelCase):
         self.assertEqual(upload.url, f"https://rupload.facebook.com{path(a.meta_id)}")  # returned URL, verbatim
         self.assertEqual((upload.body, upload.auth), (FBR_MP4, "page"))
         self.assert_calls(1, 1, 1)
-        self.assertEqual([{k: e[k] for k in ("host", "path_form", "reasons")} for e in self.events("fb_reel_upload_url")],
-                         [{"host": "rupload.facebook.com", "path_form": form, "reasons": "none"}])
+        shape = {"unversioned": "/video-upload/<n>", "versioned": "/video-upload/v<n>.<n>/<n>"}[form]
+        self.assertEqual([{k: e[k] for k in ("host", "path_form", "path_shape", "reasons")}
+                          for e in self.events("fb_reel_upload_url")],
+                         [{"host": "rupload.facebook.com", "path_form": form, "path_shape": shape, "reasons": "none"}])
         self.assert_url_audit_safe(a.meta_id)
         self.assert_no_token_leak()
 
@@ -569,7 +572,7 @@ class StartStageTest(FbReelCase):
         self.cloud.reel_start_response = lambda vid: {"video_id": vid}
         a = self.assert_unknown_blocked("fb_reel_start:missing_upload_url", uploads=0)
         self.assertEqual(a.error, "fb_reel_start:missing_upload_url")
-        self.assert_rejected_url_audit(a, ("missing", "missing", "missing"))
+        self.assert_rejected_url_audit(a, ("missing", "missing", "<missing>", "missing"))
 
     def test_invalid_upload_url_blocks_draft_and_keeps_video_id(self):
         secret = "EA" + "Q" * 12 + "url" + "7" * 9  # runtime-built fake credential inside the rejected URL
@@ -577,28 +580,51 @@ class StartStageTest(FbReelCase):
             "video_id": vid, "upload_url": f"https://rupload.facebook.com/video-upload/{vid}?access_token={secret}"}
         a = self.assert_unknown_blocked("fb_reel_start:unexpected_upload_url", uploads=0)
         # The domain and the unversioned shape survive; only the fixed "query" reason says why it was refused.
-        self.assert_rejected_url_audit(a, ("rupload.facebook.com", "unversioned", "query"))
-        for blob in (json.dumps(self.audit.events), "\n".join(self.ledger._conn.iterdump()),
-                     json.dumps(self.result()), "\n".join(self.tg.texts())):
+        self.assert_rejected_url_audit(a, ("rupload.facebook.com", "unversioned", "/video-upload/<n>", "query"))
+        for blob in (json.dumps(self.audit.events), self.audit.path.read_text(encoding="utf-8"),
+                     "\n".join(self.ledger._conn.iterdump()), json.dumps(self.result()), "\n".join(self.tg.texts())):
             self.assertNotIn(secret, blob)
             self.assertNotIn("access_token", blob)
-            self.assertNotIn("/video-upload/", blob)
+            self.assertNotIn("/video-upload/" + a.container_id, blob)
+        for blob in ("\n".join(self.ledger._conn.iterdump()), json.dumps(self.result()), "\n".join(self.tg.texts())):
+            self.assertNotIn("/video-upload/", blob)  # the masked shape is audit-only
+
+    def test_observed_other_path_rejection_audits_masked_path_shape(self):
+        # Live category: rupload.facebook.com, path_form=other_path, reasons=path. The raw URL is never kept.
+        secret = "EA" + "Z" * 14 + "sig" + "4" * 8
+        self.cloud.reel_start_response = lambda vid: {
+            "video_id": vid, "upload_url": f"https://rupload.facebook.com/video-upload/{vid}/987654/{secret}"}
+        a = self.assert_unknown_blocked("fb_reel_start:unexpected_upload_url", uploads=0)
+        self.assert_rejected_url_audit(a, ("rupload.facebook.com", "other_path", "/video-upload/<n>/<n>/<seg>", "path"))
+        on_disk = self.audit.path.read_text(encoding="utf-8")
+        (record,) = [e for e in map(json.loads, on_disk.splitlines()) if e["event"] == "fb_reel_upload_url"]
+        self.assertEqual(record["path_shape"], "/video-upload/<n>/<n>/<seg>")
+        self.assertNotIn(a.container_id, json.dumps(record))  # other events keep the ID for reconciliation
+        for leak in ("987654", secret, "Z" * 14, "https:"):
+            self.assertNotIn(leak, on_disk)
 
     def test_rejected_upload_url_audit_keeps_domain_and_path_form(self):
         cases = (
-            ("https://rupload.facebook.com:443/video-upload/v24.0/{vid}", ("rupload.facebook.com", "versioned", "port")),
-            ("https://u:p@rupload.facebook.com/video-upload/{vid}", ("rupload.facebook.com", "unversioned", "userinfo")),
-            ("http://rupload.facebook.com/video-upload/{vid}", ("rupload.facebook.com", "unversioned", "scheme")),
-            ("https://rupload.facebook.com/video-upload/{vid}#", ("rupload.facebook.com", "unversioned", "fragment")),
-            ("https://rupload.facebook.com/video-upload/v23.0/{vid}", ("rupload.facebook.com", "other_path", "path")),
-            ("https://evil.example/video-upload/v24.0/{vid}", ("other_host", "versioned", "host")),
-            ("https://graph.facebook.com/video-upload/{vid}", ("graph.facebook.com", "unversioned", "host")),
+            ("https://rupload.facebook.com:443/video-upload/v24.0/{vid}",
+             ("rupload.facebook.com", "versioned", "/video-upload/v<n>.<n>/<n>", "port")),
+            ("https://u:p@rupload.facebook.com/video-upload/{vid}",
+             ("rupload.facebook.com", "unversioned", "/video-upload/<n>", "userinfo")),
+            ("http://rupload.facebook.com/video-upload/{vid}",
+             ("rupload.facebook.com", "unversioned", "/video-upload/<n>", "scheme")),
+            ("https://rupload.facebook.com/video-upload/{vid}#",
+             ("rupload.facebook.com", "unversioned", "/video-upload/<n>", "fragment")),
+            ("https://rupload.facebook.com/video-upload/v23.0/{vid}",
+             ("rupload.facebook.com", "other_path", "/video-upload/v<n>.<n>/<n>", "path")),
+            ("https://evil.example/video-upload/v24.0/{vid}",
+             ("other_host", "versioned", "/video-upload/v<n>.<n>/<n>", "host")),
+            ("https://graph.facebook.com/video-upload/{vid}",
+             ("graph.facebook.com", "unversioned", "/video-upload/<n>", "host")),
         )
         for bad, labels in cases:
             with self.subTest(bad=bad):
                 a = self.press_new_draft(lambda vid, bad=bad: {"video_id": vid, "upload_url": bad.format(vid=vid)})
                 e = self.events("fb_reel_upload_url")[-1]
-                self.assertEqual((e["host"], e["path_form"], e["reasons"]), labels)
+                self.assertEqual((e["host"], e["path_form"], e["path_shape"], e["reasons"]), labels)
                 self.assertNotIn("evil", json.dumps(e))
                 self.assertNotIn("u:p", json.dumps(e))
                 self.assertEqual(a.error, "fb_reel_start:unexpected_upload_url")
@@ -607,8 +633,8 @@ class StartStageTest(FbReelCase):
     def assert_rejected_url_audit(self, a, labels):
         self.assertEqual(a.container_id, self.cloud_video_id())  # video ID retained for reconciliation
         self.assertEqual([e["phase"] for e in self.events("fb_reel_progress")], ["started"])
-        self.assertEqual([(e["host"], e["path_form"], e["reasons"]) for e in self.events("fb_reel_upload_url")],
-                         [labels])
+        self.assertEqual([(e["host"], e["path_form"], e["path_shape"], e["reasons"])
+                          for e in self.events("fb_reel_upload_url")], [labels])
         self.assert_url_audit_safe(a.container_id)
         self.assertEqual(self.cloud.videos[a.container_id]["media"], None)
 
@@ -646,6 +672,19 @@ URL_AUDIT_HOSTS = {"rupload.facebook.com", "graph.facebook.com", "other_facebook
 URL_AUDIT_PATH_FORMS = {"unversioned", "versioned", "other_path", "missing"}
 URL_AUDIT_REASONS = {"none", "missing", "not_string", "unparseable", "scheme", "userinfo", "port", "host", "path",
                      "query", "fragment", "control_or_space", "non_ascii", "other"}
+# A path shape is a fixed whole-path label or slash-joined tokens from a closed vocabulary: no digit, no free text.
+URL_SHAPE_LABELS = {"<missing>", "<not_string>", "<unparseable>", "<empty>", "<too_long>", "<too_many_segments>",
+                    "<control>", "<non_ascii>"}
+URL_SHAPE_TOKENS = {"", "<n>", "<seg>", "<pct>", ".", "..", "v<n>.<n>", "v<n>", "<n>.<n>", "video-upload",
+                    "ig-api-upload", "upload", "uploads", "rupload", "video", "videos", "reel", "reels", "video_reels"}
+
+
+def assert_safe_path_shape(case, shape):
+    case.assertIsInstance(shape, str)
+    case.assertLessEqual(len(shape), 300)
+    case.assertIsNone(re.search(r"[0-9%?#@:\\\s]", shape), shape)
+    if shape not in URL_SHAPE_LABELS:
+        case.assertTrue(set(shape.split("/")) <= URL_SHAPE_TOKENS, shape)
 
 
 class UploadUrlFormTest(unittest.TestCase):
@@ -694,8 +733,66 @@ class UploadUrlFormTest(unittest.TestCase):
             self.assertIn(got["host"], URL_AUDIT_HOSTS - {"missing", "not_string"}, bad)
             self.assertIn(got["path_form"], URL_AUDIT_PATH_FORMS - {"missing"}, bad)
             self.assertTrue(set(got["reasons"].split(",")) <= URL_AUDIT_REASONS - {"none"}, bad)
-            for leak in ("123", "evil", "user@", ":pw", token, "access_token", "%", "/"):
+            assert_safe_path_shape(self, got["path_shape"])
+            for leak in ("123", "evil", "user@", ":pw", token, "access_token", "%"):
                 self.assertNotIn(leak, json.dumps(got), bad)
+
+    def test_path_shape_masks_digits_strips_query_and_redacts_unknowns(self):
+        from marketing_poster.meta import fb_reel_upload_url_path_shape as shape
+        base = "https://rupload.facebook.com"
+        token = "EA" + "C" * 30
+        for url, expected in (
+                (base + "/video-upload/123/456", "/video-upload/<n>/<n>"),  # the owner's example
+                (base + "/video-upload/v24.0/123", "/video-upload/v<n>.<n>/<n>"),
+                (base + "/video-upload/123", "/video-upload/<n>"),
+                (base + "/video-upload/123?access_token=" + token + "#frag", "/video-upload/<n>"),
+                (base + "/video-upload/123?", "/video-upload/<n>"),
+                (base + "/video-upload/123#" + token, "/video-upload/<n>"),
+                ("https://u:pw@rupload.facebook.com:8443/video-upload/123", "/video-upload/<n>"),
+                (base + "/video-upload/123/", "/video-upload/<n>/"),
+                (base + "//video-upload//123", "//video-upload//<n>"),
+                (base + "/ig-api-upload/V24.0/123", "/ig-api-upload/<seg>/<n>"),
+                (base + "/Video-Upload/24.0/0123", "/<seg>/<n>.<n>/<n>"),
+                (base + "/video-upload/" + token + "/123", "/video-upload/<seg>/<n>"),
+                (base + "/video-upload/abc123def/123", "/video-upload/<seg>/<n>"),
+                (base + "/hunter2/s3cr3t/123", "/<seg>/<seg>/<n>"),
+                (base + "/video-upload/%31%32/123", "/video-upload/<pct>/<n>"),
+                (base + "/video-upload%2F123", "/<pct>"),
+                (base + "/video-upload/123;sig=abc", "/video-upload/<seg>"),
+                (base + "/video-upload/../video-upload/./123", "/video-upload/../video-upload/./<n>"),
+                (base + "/video-upload/123\\", "/video-upload/<seg>"),
+                (base + "/video-upload/１" + "23", "<non_ascii>"),
+                (base + "/video-upload/12\x003", "<control>"),
+                (base + "/video-upload/12 3", "<control>"),
+                (base + "/video-upload/12\x7f3", "<control>"),
+                (base + "/video-upload/12\t3", "<control>"),  # urlsplit would silently drop these three
+                (base + "/vid\neo-upload/1", "<control>"),
+                (base + "/video-upload/1\r", "<control>"),
+                (" " + base + "/video-upload/1", "<control>"),
+                (base, "<empty>"),
+                ("", "<empty>"),
+                ("123", "<n>"),
+                ("/video-upload/123", "/video-upload/<n>"),
+                (base + "/" + "a" * 600, "<too_long>"),
+                ("https://" + "a" * 5000 + "/video-upload/123", "<too_long>"),
+                (base + "/1" * 17, "<too_many_segments>"),
+                (base + "/video-upload" * 16, "/video-upload" * 16),
+                ("https://[rupload.facebook.com/video-upload/123", "<unparseable>"),
+                (None, "<not_string>"),
+                (b"https://rupload.facebook.com/video-upload/123", "<not_string>"),
+                (123, "<not_string>")):
+            with self.subTest(url=url):
+                got = shape(url)
+                self.assertEqual(got, expected)
+                assert_safe_path_shape(self, got)
+        # The full audit carries the same masked shape on accepted and rejected URLs alike.
+        from marketing_poster.meta import fb_reel_upload_url_audit as labels
+        self.assertEqual(labels(base + "/video-upload/v24.0/123", "v24.0", "123")["path_shape"],
+                         "/video-upload/v<n>.<n>/<n>")
+        self.assertEqual(labels(base + "/video-upload/123/456?x=" + token, "v24.0", "123")["path_shape"],
+                         "/video-upload/<n>/<n>")
+        self.assertEqual(labels(None, "v24.0", "123")["path_shape"], "<not_string>")
+        self.assertEqual(labels("https://[x/1?y", "v24.0", "123")["path_shape"], "<unparseable>")
 
     def test_exactly_two_documented_forms(self):
         from marketing_poster.meta import fb_reel_upload_url_form as form
