@@ -1,0 +1,27 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: wiki
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mihai7785/homelab.git
+    targetRevision: HEAD
+    path: infrastructure/wiki
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: wiki
+  # Private bootstrap only: no Ingress, no public route. Until the owner
+  # creates Secret wikijs-runtime, postgres waits in CreateContainerConfigError
+  # and wikijs in Init:0/1 (its wait-for-db init container loops).
+  # See docs/operations/wiki.md. Exposure needs a separate, reviewed GitOps PR.
+  # The Namespace manifest (wave -3) still applies the Pod Security labels.
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

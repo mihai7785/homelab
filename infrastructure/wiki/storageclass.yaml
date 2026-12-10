@@ -1,0 +1,16 @@
+# Same k3s local-path provisioner and node directory as the default
+# local-path class (left untouched), but PVs are Retained: deleting a PVC
+# leaves the PV Released and its data on the node SSD for manual recovery.
+# No NFS: PostgreSQL data stays on the raspberry-agentic-main root SSD.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-path-retain
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+    # Cluster-scoped; Retained PVs may still reference it after app removal.
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
