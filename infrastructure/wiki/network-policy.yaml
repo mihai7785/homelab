@@ -1,8 +1,7 @@
 # YAML alone does not prove isolation: k3s enforcement must be checked with
 # from-Pod probes (docs/operations/wiki.md). kubectl port-forward is tunnelled
 # by the API server and kubelet into the Pod network namespace, so a working
-# port-forward says nothing about normal ingress. No ingress allow exists for
-# Wiki.js; the later exposure PR must add one for Traefik only.
+# port-forward says nothing about normal ingress. Only Traefik is allowed in.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -86,3 +85,28 @@ spec:
               - 240.0.0.0/4
       ports:
         - { protocol: TCP, port: 443 }
+---
+# Traefik is the only normal cluster client permitted to Wiki.js on 3000.
+# Both selectors are required: a namespace-only peer would admit other Pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: wikijs-from-traefik
+  namespace: wiki
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: wikijs
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - { protocol: TCP, port: 3000 }

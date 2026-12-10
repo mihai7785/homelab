@@ -1,0 +1,20 @@
+# NPM terminates TLS with its existing certificate, preserves Host and forwards
+# plain HTTP to Traefik VIP 192.168.1.205:80. Do not redirect here: redirecting
+# web to websecure would loop behind NPM. This route becomes reachable directly
+# on the Traefik VIP as soon as Argo CD syncs; anonymous access must be denied.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: wiki-7go
+  namespace: wiki
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: Host(`wiki.7go.dev`)
+      kind: Rule
+      services:
+        - name: wikijs
+          port: 80
