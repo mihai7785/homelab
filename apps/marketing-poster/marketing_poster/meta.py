@@ -301,17 +301,72 @@ def fb_reel_upload_url_form(url, version: str, video_id: str) -> Optional[str]:
     return None
 
 
-# Fixed, ordered rejection reasons; nothing from the URL itself is ever audited.
+# Fixed, ordered rejection reasons; no URL text is audited (the path only as a masked, closed-vocabulary shape).
 _FB_UPLOAD_URL_REASONS = ("scheme", "userinfo", "port", "host", "path", "query", "fragment",
                           "control_or_space", "non_ascii", "unparseable")
 _C0_OR_SPACE = "".join(map(chr, range(0x21)))
+# Path shape: structural literals survive (after digit masking), every other segment is a fixed token.
+_SHAPE_MAX_URL = 2048
+_SHAPE_MAX_PATH = 512
+_SHAPE_MAX_SEGMENTS = 16
+_SHAPE_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_SHAPE_DIGITS_RE = re.compile(r"[0-9]+")
+_SHAPE_LITERALS = frozenset({"<n>", "v<n>.<n>", "v<n>", "<n>.<n>", ".", "..", "video-upload", "ig-api-upload",
+                             "upload", "uploads", "rupload", "video", "videos", "reel", "reels", "video_reels"})
+
+
+def _path_shape_segment(seg: str) -> str:
+    if seg == "":
+        return ""
+    if "%" in seg:
+        return "<pct>"  # never decoded
+    if not _SHAPE_SEGMENT_RE.fullmatch(seg):
+        return "<seg>"
+    masked = _SHAPE_DIGITS_RE.sub("<n>", seg)
+    return masked if masked in _SHAPE_LITERALS else "<seg>"
+
+
+def fb_reel_upload_url_path_shape(url) -> str:
+    """Bounded, digit-masked shape of the URL path, e.g. `/video-upload/<n>/<n>`; diagnostic only.
+
+    Query, fragment, scheme, userinfo, host and port are dropped. Every ASCII digit run becomes `<n>`; a segment
+    with a percent escape becomes `<pct>`; any segment that is not a known structural literal becomes `<seg>`, so
+    no ID, token or free text survives. Malformed input yields one fixed `<label>` for the whole path."""
+    if not isinstance(url, str):
+        return "<not_string>"
+    if len(url) > _SHAPE_MAX_URL:
+        return "<too_long>"
+    # Checked on the raw string: urlsplit silently drops tab/CR/LF and leading C0, which could forge a literal.
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return "<control>"
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except ValueError:
+        return "<unparseable>"
+    if not path:
+        return "<empty>"
+    if len(path) > _SHAPE_MAX_PATH:
+        return "<too_long>"
+    if not path.isascii():
+        return "<non_ascii>"
+    segments = path.split("/")
+    if len(segments) > _SHAPE_MAX_SEGMENTS + 1:  # the leading "/" yields one empty first segment
+        return "<too_many_segments>"
+    return "/".join(_path_shape_segment(s) for s in segments)
 
 
 def fb_reel_upload_url_audit(url, version: str, video_id: str) -> Dict[str, str]:
-    """Fixed diagnostic labels for a returned upload URL: domain class, path form and rejection reasons.
+    """Fixed diagnostic labels for a returned upload URL: domain class, path form, path shape and rejection reasons.
 
     Diagnostic only; `fb_reel_upload_url_form` alone decides acceptance. Values come from fixed vocabularies so
-    no host, userinfo, port, query, fragment, path or video ID from the response is ever copied."""
+    no host, userinfo, port, query, fragment or video ID from the response is ever copied; the path appears only
+    as `fb_reel_upload_url_path_shape`, with digits masked and unknown segments redacted."""
+    labels = _fb_reel_upload_url_labels(url, version, video_id)
+    labels["path_shape"] = fb_reel_upload_url_path_shape(url)
+    return labels
+
+
+def _fb_reel_upload_url_labels(url, version: str, video_id: str) -> Dict[str, str]:
     if not isinstance(url, str):
         return {"host": "not_string", "path_form": "missing", "reasons": "not_string"}
     form = fb_reel_upload_url_form(url, version, video_id)
@@ -722,9 +777,10 @@ class FacebookReel:
             return stop
         upload_url = resp.get("upload_url")
         path_form = fb_reel_upload_url_form(upload_url, self.graph.version, video_id)
-        # Only fixed labels are audited: never the returned URL, its query or the video ID inside it.
+        # Only fixed labels and the digit-masked path shape are audited: never the URL, its query or the video ID.
         missing = "upload_url" not in resp
-        labels = ({"host": "missing", "path_form": "missing", "reasons": "missing"} if missing
+        labels = ({"host": "missing", "path_form": "missing", "path_shape": "<missing>", "reasons": "missing"}
+                  if missing
                   else fb_reel_upload_url_audit(upload_url, self.graph.version, video_id))
         self.p.audit.event("fb_reel_upload_url", **labels)
         if path_form is None:
