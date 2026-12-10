@@ -1,4 +1,4 @@
-"""Static checks for the Wiki.js 3 private-bootstrap GitOps manifests.
+"""Static checks for the Wiki.js 3 GitOps manifests and restricted ingress.
 
 Run: python3 -m unittest discover -s tests/gitops
 Needs PyYAML (fails, not skips, without it). Proves only what the YAML says,
@@ -55,16 +55,25 @@ class WikiManifests(unittest.TestCase):
     def test_only_expected_kinds_and_namespace(self):
         self.assertEqual(set(self.by_kind), {"Namespace", "StorageClass", "NetworkPolicy",
                                              "ConfigMap", "Service", "PersistentVolumeClaim",
-                                             "Deployment"})
+                                             "Deployment", "IngressRoute"})
         for d in self.docs:
             if d["kind"] not in ("Namespace", "StorageClass"):
                 self.assertEqual(d["metadata"]["namespace"], NS, d["metadata"]["name"])
         self.assertEqual(set(self.deploys), {"postgres", "wikijs"})
 
-    def test_no_public_route_and_no_secret_values(self):
-        for kind in ("Ingress", "IngressRoute", "IngressRouteTCP", "HTTPRoute", "Gateway",
+    def test_only_expected_public_route_and_no_secret_values(self):
+        for kind in ("Ingress", "IngressRouteTCP", "HTTPRoute", "Gateway",
                      "Secret", "Job", "CronJob", "ServiceAccount", "Role", "RoleBinding"):
             self.assertNotIn(kind, self.by_kind)
+        routes = self.by_kind["IngressRoute"]
+        self.assertEqual(len(routes), 1)
+        route = routes[0]
+        self.assertEqual((route["metadata"]["name"], route["metadata"]["namespace"]),
+                         ("wiki-7go", NS))
+        self.assertEqual(route["spec"], {"entryPoints": ["web"], "routes": [{
+            "match": "Host(`wiki.7go.dev`)", "kind": "Rule",
+            "services": [{"name": "wikijs", "port": 80}]}]})
+        self.assertNotIn("tls", route["spec"])
         for svc in self.by_kind["Service"]:
             self.assertEqual(svc["spec"]["type"], "ClusterIP", svc["metadata"]["name"])
             for p in svc["spec"]["ports"]:
@@ -75,7 +84,7 @@ class WikiManifests(unittest.TestCase):
             for c in pod["containers"] + pod.get("initContainers", []):
                 self.assertNotIn("hostPort", str(c.get("ports", [])))
         text = "\n".join(p.read_text() for p in sorted(INFRA.glob("*.yaml"))) + APP.read_text()
-        self.assertNotRegex(text, r"(?i)ingressClassName|traefik\.ingress|kind:\s*Ingress")
+        self.assertNotRegex(text, r"(?i)ingressClassName|traefik\.ingress")
 
     def test_application(self):
         app = yaml.safe_load(APP.read_text())
@@ -198,6 +207,16 @@ class WikiManifests(unittest.TestCase):
         egress = pols["wikijs-egress"]["egress"]
         self.assertIn({"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "postgres"}}}],
                        "ports": [{"protocol": "TCP", "port": 5432}]}, egress)
+        wikijs_in = pols["wikijs-from-traefik"]
+        self.assertEqual(wikijs_in["podSelector"],
+                         {"matchLabels": {"app.kubernetes.io/name": "wikijs"}})
+        self.assertEqual(wikijs_in["policyTypes"], ["Ingress"])
+        self.assertEqual(wikijs_in["ingress"], [{"from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "traefik"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}}
+        }], "ports": [{"protocol": "TCP", "port": 3000}]}])
+        self.assertEqual(set(pols), {"default-deny", "postgres-from-wikijs",
+                                     "wikijs-egress", "wikijs-from-traefik"})
         for rule in egress:
             for peer in rule["to"]:
                 if "ipBlock" in peer:
@@ -205,8 +224,8 @@ class WikiManifests(unittest.TestCase):
                     self.assertIn("192.168.0.0/16", peer["ipBlock"]["except"])
                     self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 443}])
         for name, spec in pols.items():
-            if name != "postgres-from-wikijs":
-                self.assertFalse(spec.get("ingress"), f"{name}: no Wiki.js ingress allow")
+            if name not in ("postgres-from-wikijs", "wikijs-from-traefik"):
+                self.assertFalse(spec.get("ingress"), f"{name}: unexpected ingress allow")
 
 
 if __name__ == "__main__":

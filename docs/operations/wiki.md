@@ -1,14 +1,20 @@
-# Wiki.js 3 — private bootstrap runbook
+# Wiki.js 3 — operations and staged exposure
 
-**Status:** manifests only (PR 2). Nothing here has been applied, installed or
-tested against the cluster. `gitops/apps` is synced by the app-of-apps with
-auto prune/selfHeal, so **merging deploys immediately**.
+**Status (verified 2026-12-10):** Wiki.js and PostgreSQL are running in `wiki`;
+the `wiki` Argo CD application is `Synced/Healthy`. The owner configured
+Guests to deny page reads and created `sandbox/test`. An anonymous GET of
+`/sandbox/test` through a new localhost port-forward returned 404 with the
+same login HTML as `/login`; an authenticated MCP `get_page` succeeded. The
+exposure changes in this PR are **not live until merge**; Argo CD auto-syncs
+and auto-prunes, so merging applies them immediately. NPM #9 remains on its
+old, decommissioned backend until a separately approved API update.
 
 Scope: `gitops/apps/wiki.yaml`, `infrastructure/wiki/`,
 `tests/gitops/test_wiki_manifests.py`. Wiki.js `3.9.0` + PostgreSQL `18.1` on
-`raspberry-agentic-main` (arm64, SSD). **No Ingress, IngressRoute, LoadBalancer
-or NodePort exists**: the wiki is reachable only through a localhost
-`kubectl port-forward` until a separate exposure PR (see "Later exposure").
+`raspberry-agentic-main` (arm64, SSD). Services remain ClusterIP; the new
+Traefik IngressRoute uses the existing HTTP VIP `192.168.1.205:80`, after NPM
+terminates TLS. The site hostname stays `*` until the owner changes it from
+the HTTPS session after the NPM cutover (preserves localhost access meanwhile).
 
 ## What the manifests do
 
@@ -18,8 +24,10 @@ or NodePort exists**: the wiki is reachable only through a localhost
 | StorageClass `local-path-retain` | -3 | `rancher.io/local-path`, `Retain`, `WaitForFirstConsumer`; default `local-path` class untouched; `Delete=false,Prune=false` |
 | NetworkPolicy `default-deny` | -2 | All ingress and egress denied for every Pod |
 | NetworkPolicy `postgres-from-wikijs` | -1 | PostgreSQL ingress: TCP 5432 from Wiki.js Pods only |
-| NetworkPolicy `wikijs-egress` | -1 | Wiki.js egress: CoreDNS 53, PostgreSQL 5432, public IPv4 TCP 443 (private/reserved ranges excluded). No Wiki.js ingress rule |
+| NetworkPolicy `wikijs-egress` | -1 | Wiki.js egress: CoreDNS 53, PostgreSQL 5432, public IPv4 TCP 443 (private/reserved ranges excluded) |
+| NetworkPolicy `wikijs-from-traefik` | -1 | Wiki.js ingress: TCP 3000 from Pods labelled `app.kubernetes.io/name=traefik` in namespace `traefik` only |
 | ConfigMap `wikijs-config`, Services `postgres`, `wikijs` | 0 | ClusterIP only; `wikijs` 80 → 3000 |
+| IngressRoute `wiki-7go` | 0 | `web` / Host `wiki.7go.dev` → Service `wikijs:80`; no TLS or redirect in Traefik |
 | PVCs `postgres-data` 20Gi, `wikijs-data` 5Gi | 1 | `local-path-retain`, RWO; `Delete=false,Prune=false` |
 | Deployments `postgres`, `wikijs` | 1 | 1 replica, Recreate, pinned `tag@digest`, `IfNotPresent`, hostname + arch nodeSelector, non-root, read-only root, no capabilities, RuntimeDefault seccomp, no SA token, no service links, probes, requests/limits |
 
@@ -44,7 +52,7 @@ PostgreSQL 18 image layout: the volume is mounted at `/var/lib/postgresql`;
   Wiki.js creates its `wiki` schema and the `ltree`/`pg_trgm` extensions itself.
 - Both image indexes contain `linux/arm64` (registry checked 2026-12-10).
 
-## Pre-merge gate
+## Original private-bootstrap pre-merge gate (historical)
 
 1. Hermes and an independent reviewer have reviewed the diff;
    `python3 -m unittest tests/gitops/test_wiki_manifests.py` passes. (The
@@ -61,7 +69,7 @@ PostgreSQL 18 image layout: the volume is mounted at `/var/lib/postgresql`;
 4. NPM proxy host #9 and Pi-hole stay unchanged (still the decommissioned
    `192.168.1.200:3001` target).
 
-## Post-merge observations (before the Secret exists)
+## Original bootstrap post-merge observations (before the Secret existed)
 
 ```bash
 kubectl -n argocd get application wiki
@@ -77,8 +85,8 @@ Expected: both Pods scheduled on `raspberry-agentic-main`; `postgres` in
 loops until PostgreSQL listens); both PVCs
 `Bound` (binding happens at scheduling, before containers start); PVs
 `Retain` on `raspberry-agentic-main`; Argo app health `Progressing`/`Degraded`
-until the Secret exists. No `Ingress` in namespace `wiki`. Stop and report if a
-Pod is placed elsewhere or a PV shows `Delete`.
+until the Secret exists. No `Ingress` in namespace `wiki` at bootstrap time.
+Stop and report if a Pod is placed elsewhere or a PV shows `Delete`.
 
 ## Owner: create the runtime Secret (after merge, before first start)
 
@@ -136,9 +144,10 @@ kubectl -n wiki port-forward --address 127.0.0.1 svc/wikijs 8080:80
 ```
 
 Open `http://127.0.0.1:8080` on the same machine, sign in with the admin
-account, then configure: site URL (final HTTPS name, used later), authentication,
-groups, and the **Guests** group with no page read/write rules. The exact
-3.9.0 admin menu labels were not verified here.
+account, then configure the title, Trust Proxy, authentication, groups and
+the **Guests** group to deny read access. Keep the site hostname `*` while
+administering over localhost; the owner will set `wiki.7go.dev` after the
+approved NPM switch from the HTTPS session.
 
 Anonymous-deny check: in a private browser window (no session) through the
 same port-forward, the home page and a known page path must show the login
@@ -168,16 +177,33 @@ another namespace, a temporary probe Pod must time out on
 Like the marketing-poster rule, public TCP 443 includes the home WAN address:
 if the router hairpins it, the Pod could reach NPM that way; probe and report.
 
-## Later exposure (separate PR — required)
+## Restricted Traefik exposure (this PR)
 
-This PR contains no activation gate in Git; the gate is that no route exists.
-Exposure needs its own reviewed GitOps PR, merged only after the owner has
-verified the anonymous-deny check above. It adds the Ingress/IngressRoute and a
-NetworkPolicy allowing only Traefik to reach Wiki.js on 3000. Any Ingress is
-reachable directly on the Traefik VIP `192.168.1.205`, so gating by the NPM
-target alone is not enough. Only after that PR, and with explicit owner
-approval, the owner switches NPM proxy host #9 from `192.168.1.200:3001` to the
-Traefik VIP. Do not mutate the cluster by hand to expose or gate the wiki.
+**Pre-merge:** the owner has denied Guests page reads and the known published
+`sandbox/test` returned login HTML for an anonymous request; authenticated MCP
+`get_page` succeeded. Verify Traefik Pod label `app.kubernetes.io/name=traefik`
+and namespace label `kubernetes.io/metadata.name=traefik` are still present.
+This PR adds exactly one HTTP IngressRoute on `web` for `wiki.7go.dev` and
+one ingress allow rule for Traefik Pods to Wiki.js TCP 3000. No new TLS Secret,
+redirect, Pi-hole or NPM change. **The route is reachable directly on the VIP
+as soon as Argo CD syncs**, before the NPM switch; the application must keep
+Guests blocked. This is not a network-level access control for the VIP.
+
+**Immediately after merge, before touching NPM:** read back Argo CD
+`wiki` `Synced/Healthy`, `IngressRoute/wiki-7go`, and
+`NetworkPolicy/wikijs-from-traefik`. Through `http://192.168.1.205` with
+`Host: wiki.7go.dev`, verify `/` returns login HTML and `/sandbox/test` does
+not reveal page content; confirm the six existing 7go.dev routes remain healthy
+and NPM #9 still targets the old backend. If the VIP probe fails or reveals
+content, stop; revert this PR through a new PR (never patch Argo objects by
+hand). Only after these checks may the owner explicitly approve updating NPM
+#9 to `http://192.168.1.205:80`, preserving all its other settings. Snapshot
+NPM #9 JSON before any approved change. After cutover, test HTTPS/TLS, page
+privacy and authenticated MCP externally, plus the six existing routes. The
+owner then sets the Wiki hostname to `wiki.7go.dev` in the HTTPS admin session.
+Restoring NPM #9's original target is a configuration rollback, **not** a
+working service rollback: Wiki.js v2 at `192.168.1.200:3001` was removed.
+Do not mutate the cluster by hand to expose or gate the wiki.
 
 ## Backups — PLANNED, NOT RUNNING
 
