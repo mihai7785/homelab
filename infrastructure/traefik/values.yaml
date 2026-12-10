@@ -7,11 +7,18 @@ providers:
 
 service:
   type: LoadBalancer
+  spec:
+    # Keep the NPM source IP when the MetalLB VIP reaches this entrypoint.
+    externalTrafficPolicy: Local
 
 ports:
   web:
     port: 8000
     exposedPort: 80
+    forwardedHeaders:
+      trustedIPs:
+        - 192.168.1.200/32
+      insecure: false
   websecure:
     port: 8443
     exposedPort: 443
