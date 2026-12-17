@@ -4,10 +4,18 @@ set -Eeuo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$here"
-for cmd in ssh tar sha256sum; do command -v "$cmd" >/dev/null; done
+for cmd in ssh tar sha256sum git; do command -v "$cmd" >/dev/null; done
 ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8)
-source_hash=$(sha256sum Dockerfile entrypoint.sh | sha256sum | cut -c1-16)
-image="localhost/marketing-agent:phase1-${source_hash}"
+# Every file streamed into the build context is part of the fingerprint.
+sources=(Dockerfile entrypoint.sh init.sh)
+# Build only committed sources so the tag names the reviewed PR head.
+if ! git diff --quiet HEAD -- "${sources[@]}" || [[ -n $(git ls-files --others --exclude-standard -- "${sources[@]}") ]]; then
+  echo 'Image sources differ from HEAD; commit or check out the reviewed head first.' >&2
+  exit 1
+fi
+source_hash=$(sha256sum "${sources[@]}" | sha256sum | cut -c1-16)
+printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
+image="localhost/marketing-agent:v1.0.6-${source_hash}"
 builder="marketing-agent-${source_hash}-$$"
 helper_preexisting=1
 
@@ -39,8 +47,14 @@ if ! remote 'docker image inspect moby/buildkit:buildx-stable-1 >/dev/null 2>&1'
   helper_preexisting=0
 fi
 remote "docker buildx create --name '$builder' --driver docker-container --bootstrap >/dev/null"
-tar -cf - Dockerfile entrypoint.sh | remote "docker buildx build --builder '$builder' --platform linux/amd64 --progress=plain --load --tag '$image' -"
+tar -cf - "${sources[@]}" | remote "docker buildx build --builder '$builder' --platform linux/amd64 --progress=plain --load --tag '$image' -"
 remote "docker image inspect '$image' --format 'Built image={{.Id}} size={{.Size}} architecture={{.Architecture}}'"
+image_id=$(remote "docker image inspect '$image' --format '{{.Id}}'")
+image_arch=$(remote "docker image inspect '$image' --format '{{.Os}}/{{.Architecture}}'")
+if [[ "$image_arch" != linux/amd64 ]]; then
+  echo "Built image is $image_arch, not linux/amd64; import refused." >&2
+  exit 1
+fi
 image_bytes=$(remote "docker image inspect '$image' --format '{{.Size}}'")
 node_free_bytes=$(node 'df -B1 --output=avail /var/lib/rancher/k3s | awk "NR==2 {print \$1}"')
 # Conservative import allowance: image bytes for containerd content and again
@@ -59,4 +73,11 @@ fi
 remote "docker save '$image'" | node 'sudo -n k3s ctr -n k8s.io images import -'
 node "sudo -n k3s ctr -n k8s.io images ls -q | grep -Fx '$image' >/dev/null"
 node "sudo -n k3s ctr -n k8s.io images check | grep -F '$image'"
+# The CRI image ID is the image config digest, the same value as Docker's ID.
+node_id=$(node "sudo -n k3s crictl inspecti -o go-template --template '{{.status.id}}' '$image'")
+if [[ "$node_id" != "$image_id" ]]; then
+  printf 'Imported image ID %s does not match built image ID %s.\n' "$node_id" "$image_id" >&2
+  exit 1
+fi
+printf 'Verified %s on k3s-server-01: image ID %s.\n' "$image" "$image_id"
 printf 'Imported %s into k3s containerd (namespace k8s.io); removing dedicated build cache.\n' "$image"

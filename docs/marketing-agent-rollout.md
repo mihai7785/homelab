@@ -1,5 +1,7 @@
 # Marketing agent: gated rollout (not deployment authorization)
 
+> **Hermes v1.0.6 upgrade:** the image, single-gateway Deployment and `marketing-init` initContainer are described in [`operations/marketing-agent-hermes-v1.md`](operations/marketing-agent-hermes-v1.md). The phase-1 history below refers to the v0.22.5 `phase1-ef4b693f9079044e` image and its `hermes serve` container.
+
 This PR is **ready for review, not approved for merge**. Mihai's explicit Tier 3 `da` in chat for the NetworkPolicies is still required before merge and Argo sync. The image is built only on `dockerhome`, then streamed over SSH into the `k8s.io` containerd namespace on `k3s-server-01`; there is no GHCR, GitHub Actions workflow or registry pull. The fixed source-derived tag in the Deployment is `localhost/marketing-agent:phase1-ef4b693f9079044e` with `imagePullPolicy: Never`. This tag is a hash of `Dockerfile` and `entrypoint.sh`, not a registry digest; a rebuild with identical sources can differ if apt/PyPI dependencies change. Record the actual image ID and rebuild/reimport before rollout if the source changes. A local image exists only on the node where imported; the Deployment is pinned to that node. Never use `latest` or a floating pull.
 
 ## Reproducible local build and transfer
