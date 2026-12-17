@@ -21,8 +21,6 @@ spec:
         kubernetes.io/hostname: k3s-server-01
         kubernetes.io/arch: amd64
       automountServiceAccountToken: false
-      # Desktop gateway status/restart validates the live PID across containers.
-      shareProcessNamespace: true
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
@@ -31,78 +29,15 @@ spec:
         fsGroup: 10000
         seccompProfile:
           type: RuntimeDefault
-      containers:
-        - name: hermes
-          # Local-only amd64 image imported on k3s-server-01 (2026-11-02).
-          # Keep this fixed tag paired with imagePullPolicy: Never; rebuild and
-          # reimport on that node before changing the image source or placement.
-          image: localhost/marketing-agent:phase1-ef4b693f9079044e
+      initContainers:
+        - name: marketing-init
+          # Upstream /init and stage2-hook.sh never run in this image: this runs
+          # their config migration, dependency refresh and skills sync, then sets
+          # webapp.* via the v1 CLI and fails closed before the gateway starts.
+          # No Secret is mounted or referenced here.
+          image: localhost/marketing-agent:v1.0.6-1b704cbaecb0091d
           imagePullPolicy: Never
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          resources:
-            requests:
-              cpu: 250m
-              memory: 512Mi
-            limits:
-              cpu: 1500m
-              memory: 1536Mi
-          env:
-            # With a shared PID namespace tini is not PID 1; reap child tools.
-            - name: TINI_SUBREAPER
-              value: "1"
-            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
-              valueFrom:
-                secretKeyRef: { name: marketing-agent-serve-auth, key: username }
-            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: marketing-agent-serve-auth, key: password }
-            - name: HERMES_DASHBOARD_BASIC_AUTH_SECRET
-              valueFrom:
-                secretKeyRef: { name: marketing-agent-serve-auth, key: signing-secret }
-          ports:
-            - { name: http, containerPort: 9119, protocol: TCP }
-          startupProbe:
-            exec:
-              command:
-                - /opt/hermes/.venv/bin/python
-                - -c
-                - "import socket; s=socket.create_connection(('127.0.0.1',9119),2); s.close()"
-            periodSeconds: 10
-            failureThreshold: 30
-          readinessProbe:
-            exec:
-              command:
-                - /opt/hermes/.venv/bin/python
-                - -c
-                - "import socket; s=socket.create_connection(('127.0.0.1',9119),2); s.close()"
-            periodSeconds: 10
-          livenessProbe:
-            exec:
-              command:
-                - /opt/hermes/.venv/bin/python
-                - -c
-                - "import socket; s=socket.create_connection(('127.0.0.1',9119),2); s.close()"
-            periodSeconds: 30
-          volumeMounts:
-            - { name: home, mountPath: /opt/data }
-            - { name: tmp, mountPath: /tmp }
-            - { name: shm, mountPath: /dev/shm }
-        - name: gateway
-          # One foreground gateway per HERMES_HOME; Kubernetes supervises this
-          # container independently of hermes serve (no s6 or second API port).
-          image: localhost/marketing-agent:phase1-ef4b693f9079044e
-          imagePullPolicy: Never
-          command: ["/usr/local/bin/marketing-tini", "-s", "-g", "--", "/bin/sh", "-ec"]
-          args:
-            - |
-              test -w /opt/data
-              mkdir -p "$XDG_RUNTIME_DIR"
-              chmod 0700 "$XDG_RUNTIME_DIR"
-              exec /opt/hermes/.venv/bin/hermes gateway run --no-supervise --external-supervisor
+          command: ["/usr/local/bin/marketing-tini", "-g", "--", "/usr/local/bin/marketing-init"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -114,47 +49,89 @@ spec:
               memory: 256Mi
             limits:
               cpu: 1000m
-              memory: 1024Mi
-          # A running process alone is not proof the scheduler/control loop is ready.
-          # Do not make the serve Service endpoint Ready before the gateway replies.
+              memory: 1536Mi
+          volumeMounts:
+            - { name: home, mountPath: /opt/data }
+            - { name: init-tmp, mountPath: /tmp }
+      containers:
+        - name: gateway
+          # Local-only amd64 image built from this PR head and imported on
+          # k3s-server-01 by apps/marketing-agent/build-local.sh. Keep this fixed
+          # source-hash tag paired with imagePullPolicy: Never; rebuild and
+          # reimport on that node before changing the image source or placement.
+          # One foreground gateway per HERMES_HOME (image entrypoint), supervised
+          # by Kubernetes; it also serves the authenticated Webapp on port 9119.
+          image: localhost/marketing-agent:v1.0.6-1b704cbaecb0091d
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            # The former hermes serve + gateway containers combined.
+            requests:
+              cpu: 350m
+              memory: 768Mi
+            limits:
+              cpu: 2000m
+              memory: 2560Mi
+          env:
+            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+              valueFrom:
+                secretKeyRef: { name: marketing-agent-serve-auth, key: username }
+            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: marketing-agent-serve-auth, key: password }
+            - name: HERMES_DASHBOARD_BASIC_AUTH_SECRET
+              valueFrom:
+                secretKeyRef: { name: marketing-agent-serve-auth, key: signing-secret }
+          ports:
+            - { name: http, containerPort: 9119, protocol: TCP }
+          # Ready only when BOTH the Webapp listener accepts and the gateway
+          # control loop answers identify; a listening socket alone is not enough.
           startupProbe:
             exec:
               command:
                 - /opt/hermes/.venv/bin/python
                 - -B
                 - -c
-                - 'from pathlib import Path; from gateway.control_socket import identify_gateway; i=identify_gateway(Path("/opt/data"), timeout=1.0); raise SystemExit(0 if i and i.get("pid") else 1)'
+                - 'import socket; from pathlib import Path; from gateway.control_socket import identify_gateway; socket.create_connection(("127.0.0.1", 9119), 2).close(); i=identify_gateway(Path("/opt/data"), timeout=1.0); raise SystemExit(0 if i and i.get("pid") else 1)'
             periodSeconds: 10
-            timeoutSeconds: 3
-            failureThreshold: 30
+            timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             exec:
               command:
                 - /opt/hermes/.venv/bin/python
                 - -B
                 - -c
-                - 'from pathlib import Path; from gateway.control_socket import identify_gateway; i=identify_gateway(Path("/opt/data"), timeout=1.0); raise SystemExit(0 if i and i.get("pid") else 1)'
+                - 'import socket; from pathlib import Path; from gateway.control_socket import identify_gateway; socket.create_connection(("127.0.0.1", 9119), 2).close(); i=identify_gateway(Path("/opt/data"), timeout=1.0); raise SystemExit(0 if i and i.get("pid") else 1)'
             periodSeconds: 10
-            timeoutSeconds: 3
+            timeoutSeconds: 5
+          # Liveness only restarts a dead listener; a busy control loop (long
+          # browser task) drops readiness instead of being killed mid-task.
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           volumeMounts:
             - { name: home, mountPath: /opt/data }
-            - { name: gateway-tmp, mountPath: /tmp }
-            - { name: gateway-shm, mountPath: /dev/shm }
+            - { name: tmp, mountPath: /tmp }
+            - { name: shm, mountPath: /dev/shm }
       volumes:
         - name: home
           persistentVolumeClaim:
             claimName: marketing-agent-home
+        - name: init-tmp
+          emptyDir:
+            sizeLimit: 512Mi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
         - name: shm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 256Mi
-        - name: gateway-tmp
-          emptyDir:
-            sizeLimit: 256Mi
-        - name: gateway-shm
           emptyDir:
             medium: Memory
             sizeLimit: 256Mi
