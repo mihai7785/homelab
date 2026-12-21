@@ -1,0 +1,14 @@
+{
+  "_sample": "DEMO DATA - fictional, bundled with homelab-control-plane; not a live observation",
+  "sources": ["https://pve-a.example.invalid:8006", "https://pve-b.example.invalid:8006"],
+  "errors": [],
+  "items": [
+    {"node": "pve-a", "vmid": 101, "name": "demo-k3s-server", "kind": "qemu", "status": "running"},
+    {"node": "pve-a", "vmid": 102, "name": "demo-k3s-agent-1", "kind": "qemu", "status": "running"},
+    {"node": "pve-a", "vmid": 110, "name": "demo-dns", "kind": "lxc", "status": "running"},
+    {"node": "pve-b", "vmid": 201, "name": "demo-k3s-agent-2", "kind": "qemu", "status": "running"},
+    {"node": "pve-b", "vmid": 202, "name": "demo-k3s-agent-3", "kind": "qemu", "status": "running"},
+    {"node": "pve-b", "vmid": 220, "name": "demo-template", "kind": "qemu", "status": "stopped"},
+    {"node": "pve-b", "vmid": 230, "kind": "lxc", "status": "stopped"}
+  ]
+}

@@ -1,0 +1,6 @@
+# User-scope virtualenv and caches; never commit live snapshots.
+.venv/
+__pycache__/
+*.pyc
+/data/
+/snapshots/
