@@ -1,0 +1,8 @@
+# Runtime dependencies (Python >= 3.10; tested on 3.10.12).
+# grpcio/protobuf lower bounds match the checked-in generated stubs
+# (grpcio-tools 1.86.1 -> grpc gencode 1.86.1, protobuf gencode 7.35.1);
+# the stubs refuse to import on older runtimes.
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+grpcio>=1.86.1,<2
+protobuf>=7.35.1,<8

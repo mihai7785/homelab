@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Homelab · Control plane pilot</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body><main class="shell">
+<div id="mode-banner" class="banner" hidden></div>
+<div class="top"><div><div class="eyebrow">Read-only / local pilot</div><h1>Homelab overview</h1><p class="sub">A single view across Proxmox and k3s. The gRPC agent is a local contract demonstration, not a remote administrator.</p></div><button id="refresh" type="button">Refresh data</button></div>
+<div class="stamp" id="stamp">Waiting for first observation…</div>
+<div class="grid" id="summary"></div>
+<section class="panel"><div class="panelhead"><h2>Proxmox nodes</h2><span id="pve-source"></span></div><div class="nodes" id="pve-nodes"></div></section>
+<section class="panel"><div class="panelhead"><h2>Guests</h2><span>Inventory only · stopped does not imply unhealthy</span></div><div class="card tablewrap"><table><thead><tr><th>Guest</th><th>ID</th><th>Host</th><th>Type</th><th>State</th></tr></thead><tbody id="guests"></tbody></table></div></section>
+<section class="panel"><div class="panelhead"><h2>k3s nodes &amp; exceptions</h2><span id="k3s-source"></span></div><div class="nodes" id="k3s-nodes"></div><div id="exceptions" class="small exceptions"></div></section>
+<section class="panel"><div class="panelhead"><h2>gRPC lab agent</h2><span id="agent-source">127.0.0.1 only · no remote deployment</span></div><div class="card" id="agent"></div></section>
+<footer>Sources: pinned Proxmox API helper, read-only <code>kubectl get</code> over SSH, and a loopback gRPC call. Each source reports its own status and observation time; unavailable sources show as unknown with no counts—never as healthy or zero. No write controls.</footer></main>
+<script src="/static/app.js"></script>
+</body></html>

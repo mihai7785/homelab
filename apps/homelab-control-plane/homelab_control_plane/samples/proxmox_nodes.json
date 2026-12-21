@@ -1,0 +1,10 @@
+{
+  "_sample": "DEMO DATA - fictional, bundled with homelab-control-plane; not a live observation",
+  "sources": ["https://pve-a.example.invalid:8006", "https://pve-b.example.invalid:8006", "https://pve-c.example.invalid:8006"],
+  "errors": [{"endpoint": "pve-c.example.invalid", "error": "sample: endpoint did not answer"}],
+  "items": [
+    {"node": "pve-a", "status": "online", "memory": {"used": 27917287424, "total": 67108864000}},
+    {"node": "pve-b", "status": "online", "memory": {"used": 13421772800, "total": 33554432000}},
+    {"node": "pve-c", "status": "unknown", "memory": {"used": 0, "total": 0}}
+  ]
+}

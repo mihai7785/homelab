@@ -1,0 +1,6 @@
+{
+  "_sample": "DEMO DATA - fictional, bundled with homelab-control-plane; not a live observation",
+  "system_info": {"hostname": "demo-agent-host", "os": "Linux", "cpu_cores": 8, "total_ram_bytes": 16777216000},
+  "resource_usage": {"cpu_load_1m": 0.42, "available_ram_bytes": 9663676416, "total_ram_bytes": 16777216000,
+                     "root_free_bytes": 53687091200, "root_total_bytes": 107374182400, "observed_at": "sample"}
+}

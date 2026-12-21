@@ -1,0 +1,37 @@
+syntax = "proto3";
+package homelab.v1;
+
+// A deliberately read-only contract: no shell, jobs, files or service mutations.
+// Served only on loopback by homelab_control_plane.agent (plaintext, no auth).
+service LabAgent {
+  rpc GetSystemInfo (Empty) returns (SystemInfo);
+  rpc GetResourceUsage (Empty) returns (ResourceUsage);
+  // Bounded stream: the server clamps the interval to 1-30 s and stops after
+  // max_samples (0 = server default; the server also enforces a hard cap).
+  rpc StreamMetrics (MetricsRequest) returns (stream ResourceUsage);
+}
+
+message Empty {}
+
+message MetricsRequest {
+  uint32 interval_seconds = 1;
+  uint32 max_samples = 2;
+}
+
+message SystemInfo {
+  string hostname = 1;
+  string os = 2;
+  uint32 cpu_cores = 3;
+  uint64 total_ram_bytes = 4;
+}
+
+message ResourceUsage {
+  // 1-minute load average, not a CPU utilisation percentage.
+  double cpu_load_1m = 1;
+  uint64 available_ram_bytes = 2;
+  uint64 total_ram_bytes = 3;
+  uint64 root_free_bytes = 4;
+  uint64 root_total_bytes = 5;
+  // RFC 3339 UTC timestamp of the sample.
+  string observed_at = 6;
+}
