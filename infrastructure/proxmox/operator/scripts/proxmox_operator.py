@@ -144,10 +144,10 @@ class PinnedPVE:
             if not cert or not hmac.compare_digest(hashlib.sha256(cert).hexdigest(),self.pin):
                 raise SafeError('TLS certificate fingerprint mismatch')
             target='/api2/json'+path
-            if method=='GET' and data:target+='?'+urlencode(data)
-            body=None if method=='GET' else urlencode(data or {}).encode('utf-8')
+            if method in ('GET','DELETE') and data:target+='?'+urlencode(data)
+            body=urlencode(data or {}).encode('utf-8') if method=='POST' else None
             headers={'Authorization':self._authorization,'Accept':'application/json'}
-            if method!='GET':headers['Content-Type']='application/x-www-form-urlencoded'
+            if method=='POST':headers['Content-Type']='application/x-www-form-urlencoded'
             conn.request(method,target,body=body,headers=headers)
             response=conn.getresponse()
             if response.status != 200:raise SafeError('API returned HTTP '+str(response.status))

@@ -175,6 +175,31 @@ class ConfigTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_delete_parameters_go_in_query_without_body(self):
+        cert = b'valid-rog-cert'
+        class FakeResponse:
+            status = 200
+            def read(self, size): return b'{"data":"UPID:proxmox-rog:test"}'
+        class FakeConn:
+            requests = []
+            sock = type('Sock', (), {'getpeercert': lambda self, binary_form=False: cert})()
+            def __init__(self, *a, **k): pass
+            def connect(self): pass
+            def request(self, method, target, body=None, headers=None):
+                self.requests.append((method, target, body, headers))
+            def getresponse(self): return FakeResponse()
+            def close(self): pass
+        entry = {**ENTRIES['proxmox-rog'], 'fingerprint': hashlib.sha256(cert).hexdigest()}
+        c = op.PinnedPVE(entry, 'proxmox-rog')
+        c._approved_write = True
+        with patch.object(op.http.client, 'HTTPSConnection', FakeConn):
+            c.write('DELETE', '/nodes/proxmox-rog/qemu/401', {'purge': 0, 'destroy-unreferenced-disks': 0})
+        method, target, body, headers = FakeConn.requests[0]
+        self.assertEqual(method, 'DELETE')
+        self.assertEqual(target, '/api2/json/nodes/proxmox-rog/qemu/401?purge=0&destroy-unreferenced-disks=0')
+        self.assertIsNone(body)
+        self.assertNotIn('Content-Type', headers)
+
     def test_rog_pin_mismatch_sends_zero_requests(self):
         class FakeConn:
             requests = []
