@@ -1,8 +1,8 @@
-# Proxmox operator helper (multi-host review artifact)
+# Proxmox operator helper (multi-host source)
 
-This directory holds the reviewed source for the Hermes Proxmox operator helper.
-It is **not installed**. It is a review artifact: Hermes keeps running the
-installed helper until the install gate below is passed.
+This directory holds the source for the Hermes Proxmox operator helper.
+The installed copy is in `~/.hermes/skills/proxmox-operator/`; installing this
+source still requires owner consent under SOUL.md.
 
 ## Approved hosts
 
@@ -96,12 +96,14 @@ Plan formats:
 - New plans use schema 2. They are written with mode `0600`.
 
 Backups go to `pbs` with `remove=0`. The helper never deletes or prunes
-backups.
+backups. For DELETE, query parameters are URL-encoded on the request target;
+there is no request body. A DELETE with form body returned HTTP 501 on ROG.
 
 ## Tests (offline)
 
 ```sh
 cd infrastructure/proxmox/operator
+umask 077
 python3 -m py_compile scripts/proxmox_operator.py
 python3 -m unittest discover -s tests -v
 ```
@@ -109,15 +111,20 @@ python3 -m unittest discover -s tests -v
 The tests use only fake config files and fake transports. They make no network
 calls and need no credentials.
 
-## Install gate
+## Installation and live verification
 
-Hermes installs this **only after a separate explicit "da"** from the owner,
-given after this review. Install steps at that point:
-1. Back up the currently installed helper, for example to
-   `proxmox_operator.py.bak-<UTC timestamp>`, with mode `0700`.
-2. Copy `scripts/proxmox_operator.py` over it.
-3. Run the offline tests, then the read-only `permissions` and `pool` commands
-   for each host.
+Mihai approved the install of commit `86ba417` and then the scoped DELETE
+transport correction in PR #46. The old skill was archived locally at
+`~/workspace/proxmox-operator-backups/proxmox-operator-pre-multinode-20261222T191653Z.tar`;
+retain that archive for rollback. The installed skill, script and tests were
+updated, and the 50 offline tests pass with `umask 077`.
 
-Nothing in this change modifies the installed helper, the skill or the config.
-No VM is created.
+The ROG smoke test cloned template 400 into VM 401 (`agent-managed`), set one
+core and 1024 MiB RAM, started it and verified it running via read-only guest
+inventory. Graceful shutdown timed out, so a separate forced-stop plan reached
+UPID `OK`. The first DELETE attempt returned HTTP 501 and did not remove the
+VM; after the transport correction, a **new** DELETE plan completed with UPID
+`OK`. Read-only guest inventory shows no VM 401, and the ROG pool contains only
+template 400. No PBS backups were modified. The installed SKILL.md, not this
+repository copy, carries the operational workflow and current SOUL.md governs
+approval.
